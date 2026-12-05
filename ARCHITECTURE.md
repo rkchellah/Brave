@@ -5,363 +5,186 @@
 
 ## What Brave Is
 
-Brave is an autonomous forex trading agent. It runs the **Frost** strategy on MetaTrader 5,
-checks every setup against recent news with DeepSeek, and either places the order or asks
-the trader to confirm it from a mobile app.
+Brave is a forex trading agent built to let data decide. It runs **one** strategy (analysis on M15 + M5, execution on M1) across every forex pair the MT5 account offers. It gates each signal on news, logs every evaluation with its features, and disables pairs whose closed-trade results fail a threshold. The phone app is monitoring-only, with a Start/Stop kill switch.
 
-The decision pipeline is a LangGraph state machine. The runtime around it — broker and
-Firebase connections, market sessions, pair selection, health — lives in `bot.py`. Order
-placement is isolated in `trade_executor.py` so live trading and human-confirmed trading
-take exactly the same code path.
+Demo first, verified on Myfxbook. Live only once the data proves an edge.
 
 ---
 
 ## Project Rules
 
 - Python only. Type hints enforced.
-- No credentials ever hardcoded — environment variables first, `config.py` as local fallback
+- No credentials hardcoded, and none in Firebase: environment variable, saved DPAPI session or terminal prompt
 - Comments explain *why*, never *what*
-- Every trade action must be logged
-- No strategy runs without defined SL, TP, and RR
+- Every trade action is logged; every strategy evaluation is logged
+- No order without SL and TP
+- Trading rules live only in `strategy.py`; bump `STRATEGY_VERSION` on any rule change
+- Measure in R, not money: the lot ceiling makes dollar risk differ between pairs
 - Update `README.md` when code changes
-- Update `CHECKLIST.md` when tasks complete
 - Always run one PowerShell command per line
-
----
-
-## Repository Structure
-
-```
-Brave/
-├── src/
-│   ├── bot.py               # Main loop, MT5 + Firebase init, credential resolution
-│   ├── graph.py             # LangGraph pipeline (DETECT→ANALYSE→RISK_CHECK→EXECUTE/HITL)
-│   ├── trade_executor.py    # Signal validation, risk sizing, MT5 order placement
-│   ├── news_fetcher.py      # Finnhub headlines + DeepSeek prompt formatting
-│   ├── news_filter.py       # ForexFactory high-impact event blackout windows
-│   ├── frost.py             # ACTIVE strategy — Asian-session mean reversion
-│   ├── flow.py              # Retired strategy — trend continuation, kept for reference
-│   ├── trade_logger.py      # Every CSV Brave writes — signals, attempts, executions
-│   ├── risk.py              # Session equity tracking + the daily loss limit definition
-│   └── seed_mt5_config.py   # One-time broker credential seed (deletable)
-├── scripts/
-│   └── clear_pending_signals.py   # One-time HITL queue cleanup
-├── backtest/                # Backtesting scripts and CSV results
-├── brave-app/               # React Native mobile app
-├── logs/                    # Runtime logs and trade CSVs (auto-generated)
-│                           # Anchored to PROJECT_ROOT via config.LOG_DIR, never to CWD
-├── config.py                # Config and credentials (never committed)
-├── requirements.txt         # Pinned Python dependencies
-└── serviceAccountKey.json   # Firebase key (never committed)
-```
-
----
-
-## Stack
-
-| Layer | Technology |
-|---|---|
-| Language | Python 3.9+ |
-| Orchestration | LangGraph 1.2.9 |
-| Trading Execution | MetaTrader 5 Python API (`MetaTrader5`) |
-| Market Data | MT5 `copy_rates_from_pos()` — H1 and M15 |
-| News Headlines | Finnhub (`finnhub-python`) |
-| News Analysis | DeepSeek `deepseek-chat` via the OpenAI-compatible client |
-| Event Calendar | ForexFactory weekly JSON (`requests`) |
-| Database | Firebase Realtime Database (`firebase-admin`) |
-| Math | NumPy |
-| Secrets | Environment variables, `config.py` fallback |
-| Mobile App | React Native + Expo (`brave-app`) |
 
 ---
 
 ## Data Flow
 
 ```
-        MT5 (H1 + M15 rates)
-                ↓
-        bot.py — skip if news window or positions+orders >= max_trades
-                ↓
-        frost.py — analyze()
-                ↓  signal dict or None
-        graph.py — DETECT
-                ↓
-        Finnhub headlines → DeepSeek → CONFIRM / OPPOSE / UNCERTAIN
-        graph.py — ANALYSE                    ↓
-                ↓                      news_analysis/ (Firebase → Insights screen)
-        graph.py — RISK_CHECK
-        (open positions + orders, daily loss limit, signal sanity)
-                ↓
-        ┌───────┴────────┐
-   CONFIRM + AUTO    UNCERTAIN or MANUAL
-        ↓                 ↓
-  trade_executor    pending_signals/ (Firebase)
-   .place_order()         ↓
-        ↓          mobile app: Confirm / Reject
-    MT5 order             ↓
-        ↓          bot.py — _process_pending_signals()
-        ↓                 └→ trade_executor.place_order()
-   alerts/ + logs/trades/*.csv
-                 trade_log.csv exit columns patched from history_deals_get
-                 when the position later hits SL/TP
+   bot.py — universe discovery (SYMBOLS=ALL → every FULL-trade forex symbol)
+        │   registers each symbol's base/profit currency with news_filter + news_fetcher
+        ▼
+   each closed M1 bar (+2 s), each OPEN pair:
+        │
+        ├─ news_filter: high-impact event ±30 min → log stage=news_pause, skip
+        ▼
+   graph.py ── DETECT ──── strategy.analyze() → log_evaluation()  (every call)
+        │        no signal → END
+        │        signal on DISABLED pair → END (shadow signal, evaluation log only)
+        ▼
+            ANALYSE ─── Finnhub → DeepSeek → CONFIRM / OPPOSE / UNCERTAIN / UNAVAILABLE
+        │        OPPOSE → END                       └→ Firebase news_analysis/
+        ▼
+            RISK_CHECK  per-pair open, account-wide open, daily loss, signal sanity
+        │        fail → END
+        ▼
+            EXECUTE ─── trade_executor.place_order() → MT5 (comment "Brave <signal_id>")
+                              └→ alerts/ TRADE_EXECUTED, logs/trades/*.csv
+        │
+   trade_log.csv row for every signal that reached ANALYSE
+        │
+   every 15 s: bot reconciles closed tickets from history_deals_get
+        → exit_time, exit_price, exit_reason, pnl, r_multiple
+        → pair_stats.refresh() → disable failing pairs → alerts/ PAIR_DISABLED
+        → Firebase pair_performance/
 ```
+
+---
+
+## Strategy Contract (`src/strategy.py`)
+
+```python
+class Strategy:
+    NAME, VERSION
+    def __init__(self, config: dict | None = None, params: Params = PARAMS): ...
+    def analyze(self, symbol: str, provided_rates: dict | None = None) -> dict | None: ...
+    last_evaluation: dict   # {"stage", "direction", "signal_id"?, "features": {...}}
+```
+
+- Live: `provided_rates=None`. It fetches **closed bars only** (`copy_rates_from_pos(..., start_pos=1, ...)`).
+- Backtest: `provided_rates = {mt5.TIMEFRAME_M15: [...], mt5.TIMEFRAME_M5: [...], mt5.TIMEFRAME_M1: [...], "tick": {"bid", "ask"}?}`. Without a tick, the last M1 close is used as bid and its `spread` field (in points) is added for the ask.
+- `FEATURE_NAMES` fixes the evaluation-log columns. Append new features at the end.
+- `STAGES` lists every stop reason, in pipeline order: `news_pause`, `no_data`, `blocked_hour`, `m15_no_trend`, `m5_no_pullback`, `m5_pullback_too_deep`, `m1_no_trigger`, `beyond_extreme`, `sl_too_tight`, `sl_too_wide`, `spread_too_wide`, `signal`.
+
+Signal dict:
+
+```python
+{
+    "symbol": str, "signal_id": str, "direction": "BUY" | "SELL",
+    "strategy_name": str, "strategy_version": str, "order_type": "MARKET",
+    "entry_price": float, "suggested_sl": float, "suggested_tp": float,
+    "risk_reward_ratio": float, "probability": str, "structure": dict,  # features
+}
+```
+
+`trade_executor.validate_signal()` checks it in DETECT and again in RISK_CHECK.
+
+Candle shape: `{time, open, high, low, close, volume, spread}`.
 
 ---
 
 ## LangGraph Pipeline (`src/graph.py`)
 
-Five nodes over a `BraveState` TypedDict. Every node catches its own exceptions and
-returns a state that routes safely to `END` — one bad symbol never stops the loop.
-
 | Node | Responsibility | Failure behaviour |
 |---|---|---|
-| `detect` | Run Frost, validate the signal shape | No signal or malformed → abort |
-| `analyse` | Finnhub headlines → DeepSeek verdict | Tool/fetch failure → `analysis_unavailable` (AUTO skip; MANUAL HITL tagged). Genuine mixed news → `UNCERTAIN` HITL |
-| `risk_check` | Positions+orders, daily loss, signal sanity | Any failure → abort |
-| `execute` | `trade_executor.place_order()` | Structured failure → `EXECUTION_FAILED` alert |
-| `hitl` | Push to `pending_signals` for confirmation | Firebase down → signal dropped, logged |
+| `detect` | Run the strategy, log the evaluation, validate the signal | No signal / disabled pair / malformed → END |
+| `analyse` | News gate. Verdicts cached 5 min per (symbol, direction), matching the Finnhub feed cache | Outage → `UNAVAILABLE`, does not block |
+| `risk_check` | `MAX_TRADES` per pair, `MAX_OPEN_TOTAL` across account, daily loss, sanity | Any failure → END |
+| `execute` | `place_order()`, push alert | Structured failure → `EXECUTION_FAILED` alert |
 
-Routing:
-
-```
-detect     → no signal                         → END
-analyse    → OPPOSE                            → END
-analyse    → data unavailable + AUTO           → END (abort_reason=analysis_unavailable)
-analyse    → CONFIRM / genuine UNCERTAIN       → risk_check
-analyse    → data unavailable + MANUAL         → risk_check (then HITL, tagged)
-risk_check → fail                              → END
-risk_check → MANUAL mode                       → hitl
-risk_check → pass + genuine UNCERTAIN          → hitl
-risk_check → pass + CONFIRM                    → execute
-```
-
-The compiled graph is cached at module level — compiling per symbol per cycle is waste.
-
-A Finnhub or DeepSeek outage is `analysis_unavailable`, not a sentiment judgment. AUTO
-skips the setup. MANUAL still asks, with `hitl_kind: data_unavailable` on the pending
-row so the app can show it as a data failure rather than mixed news.
+trade_log `outcome`: `EXECUTED`, `EXECUTION_FAILED`, `NEWS_BLOCKED`, `RISK_FAIL`.
 
 ---
 
 ## Execution Layer (`src/trade_executor.py`)
 
-One code path for both AUTO and MANUAL execution, so risk sizing and price handling
-cannot drift apart between them.
-
-Guarantees:
-
-- **Signal validated first** — required fields present, prices numeric and positive,
-  SL/TP on the correct side of entry for the direction
-- **Risk-based sizing** — `RISK_PER_TRADE_PCT` of balance across the entry→SL distance,
-  clamped to the symbol's `volume_min` / `volume_max` / `volume_step` and to `LOT_SIZE`
-- **Digit rounding** — price, SL and TP rounded to `symbol_info.digits`; unrounded values
-  are silently dropped by the broker on symbols like XAUUSD
-- **Stops level respected** — orders inside `trade_stops_level` are rejected locally
-- **Never unprotected** — an order is never sent without both SL and TP
-- **Live price re-check** — SL/TP re-validated against the fill price, not the stale signal
-- **Filling mode fallback** — IOC → FOK → RETURN on `TRADE_RETCODE_INVALID_FILL`
-- **Transient retry** — requote, price-changed, price-off, timeout and connection retcodes
-  get one retry at a refreshed price
-- **Never raises** — callers receive `{ok, ticket, price, lot, retcode, error}`
-
-Every execution appends to `logs/trades/trades_YYYY-MM-DD.csv` via
-`trade_logger.log_execution()`. All three CSVs — `trade_log.csv`, `frost_attempts.csv`
-and the per-day execution files — are written by `trade_logger` alone, so path
-anchoring and failure handling cannot drift between them.
+- Signal validated first; SL/TP on the correct side of entry
+- **Risk-based sizing in account currency:** `loss_per_lot = |entry − sl| / tick_size × tick_value_loss`, so it is correct for every quote currency. It is clamped to the symbol's volume limits and to `LOT_SIZE`
+- Prices rounded to `symbol_info.digits`; broker stops level respected
+- SL/TP re-validated against the live price; never sent without both
+- Filling mode fallback IOC → FOK → RETURN; one retry on transient retcodes
+- Never raises: returns `{ok, ticket, price, lot, retcode, error}`
 
 ---
 
-## Broker Credential Resolution
+## Pair Pruning (`src/pair_stats.py`)
 
-Broker credentials are editable from the mobile app (Settings → Broker Account), which
-writes `mt5_config`. `config.py` remains the backup source.
-
-```
-BraveBot.__init__
-  └─ _init_firebase()            ← must come first; credentials live in Firebase
-  └─ _init_mt5()
-       └─ _resolve_mt5_credentials()   ← cached for the process lifetime
-            └─ _read_mt5_credentials()
-                 ├─ Firebase mt5_config    → used only if login + password + server
-                 │                            are ALL present and valid
-                 └─ config.py              → used if the node is missing, empty,
-                                              unreadable, or partially filled
-       └─ mt5.login(login, password, server)
-```
-
-Design constraints:
-
-- **Partial config never wins.** A half-filled node falls back to `config.py` instead of
-  attempting a doomed login, so a bad edit from the app cannot lock the bot out.
-- **Resolved once per process.** `_reconnect_mt5()` reuses the cached tuple. Re-reading on
-  reconnect could silently move a running bot to a different broker account while positions
-  are open, leaving them unmonitored.
-- **Changing accounts requires a restart.** Hot-reloading would mean `mt5.shutdown()` +
-  `mt5.initialize()` mid-session. The app states this limitation in the Broker Account card.
-- **The password is never logged.** Only the source, login and server appear in the log.
-
-Security note: `mt5_config` holds the password in plaintext. Realtime Database rules must
-restrict this subtree to the owning UID.
+- State: `logs/pair_state.json`, `{symbol: {status, since, reason, disabled_at?}}`
+- Stats are recomputed from `trade_log.csv` closed rows with `strategy == "<NAME> <VERSION>"` and `timestamp >= since`
+- Disable when `trades >= PRUNE_MIN_TRADES` and (`expectancy_r < PRUNE_MIN_EXPECTANCY_R` or `profit_factor < PRUNE_MIN_PROFIT_FACTOR`). `profit_factor` is `None` until there is a loss
+- Re-enable only via CLI (`--enable`), which resets `since`
+- The bot reloads state from disk each cycle, so CLI edits reach a running bot
 
 ---
 
-## Strategy Contract
+## Logs (`src/trade_logger.py`)
 
-Every strategy must follow this interface. `graph.py` calls only `analyze()`.
+| File | Columns |
+|---|---|
+| `logs/evaluations/eval_YYYY-MM-DD.csv` | timestamp, symbol, pair_status, stage, direction, signal_id, *FEATURE_NAMES |
+| `logs/trade_log.csv` | timestamp, signal_id, strategy, symbol, direction, entry, sl, tp, rr, lot, news_verdict, news_reason, risk_check_result, outcome, mt5_ticket, exit_time, exit_price, exit_reason, pnl, r_multiple |
+| `logs/trades/trades_YYYY-MM-DD.csv` | timestamp, signal_id, symbol, strategy, direction, entry_price, sl, tp, lot, risk_reward, ticket, account_balance, account_equity |
 
-```python
-class MyStrategy:
-    def __init__(self, config: dict):
-        pass
-
-    def analyze(self, symbol: str, provided_rates: dict | None = None) -> dict | None:
-        """
-        Live mode:     provided_rates = None → fetch from MT5
-        Backtest mode: provided_rates = {mt5.TIMEFRAME_H1: [...], mt5.TIMEFRAME_M15: [...]}
-        Returns signal dict or None.
-        """
-        pass
-```
-
-**Signal dict shape:**
-```python
-{
-    "symbol":            str,    # e.g. "EURUSD"
-    "direction":         str,    # "BUY" | "SELL"
-    "strategy_name":     str,    # e.g. "Frost"
-    "order_type":        str,    # "MARKET"
-    "entry_price":       float,
-    "suggested_sl":      float,
-    "suggested_tp":      float,
-    "risk_reward_ratio": float,
-    "probability":       str,    # "HIGH" | "MEDIUM"
-    "structure":         dict,   # strategy metadata
-}
-```
-
-`trade_executor.validate_signal()` enforces the first seven fields at two points — in
-DETECT and again in RISK_CHECK — before anything reaches the broker.
+A header mismatch archives the old file (`<name>_archive_<timestamp>.csv`) instead of appending under it. All paths are anchored to `config.LOG_DIR`.
 
 ---
 
-## Candle Dict Format
+## Broker Credentials (`src/credentials.py`)
 
-All candles throughout the codebase use this shape:
-
-```python
-{
-    "time":   int,    # Unix timestamp
-    "open":   float,
-    "high":   float,
-    "low":    float,
-    "close":  float,
-    "volume": float,  # tick volume from MT5
-}
-```
-
----
-
-## Frost Strategy (`src/frost.py`) — ACTIVE
-
-**Type:** Mean reversion night scalper
-**Timeframe:** M15 only
-**Session (UTC):** Asian 00:00–06:00, no new entries after 05:30
-
-Entry requires all of:
-
-1. Inside the Asian session and before the 05:30 entry cutoff
-2. Spread below 2.0 pips — the tight-spread condition that makes the edge viable
-3. ATR between 2 and 15 pips — ranging, neither dead nor volatile
-4. Price 12–40 pips from the 20-period M15 MA. Below the floor there is no edge; above the ceiling it is a breakout, not a stretch.
-5. No trend — regression slope over the last 10 candles under 1.5 pips/candle
-6. No high-impact news within ±30 minutes (`news_filter.py`)
-
-Direction is the fade: price above the MA sells, below it buys. TP is 80% of the way back to the MA, SL is beyond the deviation extreme plus a 3-pip buffer, minimum RR 0.4 — a deliberately tight ratio carried by win rate, not by payoff.
-
-Backtest: 527 trades, 64.5% win rate, 1.64 profit factor.
-
-### Flow (`src/flow.py`) — RETIRED 2026-08-14
-
-Trend-continuation scalper: H1 fractal trend, AOI zone clustering, M15 sweep+reclaim, Pre-London through NY sessions, 1.2× ATR SL at 1.5:1 RR. Superseded by Frost, which bets on the opposite regime. The file stays on disk and is not imported anywhere; both strategies emit the same `frost_attempts.csv` schema so the two datasets remain comparable.
+Resolution: `MT5_LOGIN/PASSWORD/SERVER` env (all three) → saved DPAPI session (opt-in, `MT5_SESSION_HOURS`, default 12) → terminal prompt → fail closed. They are resolved once per process; a reconnect reuses them so a running bot never switches account. A saved session that the broker rejects is deleted. Never stored in Firebase.
 
 ---
 
 ## Firebase Data Structure
 
-Everything the bot and the mobile app exchange lives under `users/{USER_ID}/`:
+Bot writes, app reads. The app writes only `commands`.
 
 ```
 users/{USER_ID}/
-  bot_status/          balance, equity, profit, open_positions,
-                       session_pnl, is_running, active_strategy, execution_mode
-  brave_config/        execution_mode (AUTO|MANUAL), strategy_config/frost/{enabled, max_trades}
-  commands/            action: start|stop
-  health/              mt5_connected, firebase_connected, account_trade_allowed, status
-  market_status/       per-symbol OPEN|CLOSED|RESTRICTED|UNAVAILABLE
-  alerts/{push_id}/    TRADE_EXECUTED | EXECUTION_FAILED — ticket, filled_price, lot, error
-  pending_signals/     HITL queue — status PENDING|CONFIRMED|EXECUTING|EXECUTED|
-                       REJECTED|EXPIRED|FAILED, expires_at, hitl_kind
-                       (genuine_uncertainty | data_unavailable | manual_mode)
-  news_analysis/{sym}/ verdict, reason, headlines[], article_count, news_source, model,
-                       analysis_unavailable, hitl_kind
-  mt5_config/          login, password, server, updated_at, updated_by
+  bot_status/         balance, equity, profit, open_positions, session_pnl(_pct),
+                      is_running, paused_reason, active_strategy, last_cycle_at, last_cycle_secs
+  commands/           action: start|stop, timestamp            ← app writes
+  health/             mt5_connected, terminal_autotrading_enabled, account_trade_allowed,
+                      account_mode DEMO|LIVE, universe_size, active_pairs, status
+  strategy/           name, version, params{}, pruning{}, risk{}
+  pair_performance/   pairs/{key}: symbol, status, verdict, trades, wins, win_rate,
+                      expectancy_r, profit_factor, total_r, pnl, reason, since; updated_at
+  news_analysis/{key} symbol, direction, verdict, blocked, reason, headlines[], article_count
+  alerts/{push_id}    TRADE_EXECUTED | TRADE_CLOSED | EXECUTION_FAILED | PAIR_DISABLED |
+                      DAILY_LOSS_LIMIT | AUTOTRADING_DISABLED
+  market_status/      status{key: OPEN|CLOSED|UNAVAILABLE}, open_count, total
 ```
 
-### HITL signal lifecycle
-
-```
-PENDING ──user confirms──→ CONFIRMED ──bot claims──→ EXECUTING ──→ EXECUTED
-   │                                                      └──────→ FAILED
-   ├──user rejects───────→ REJECTED
-   └──expires_at passed──→ EXPIRED
-```
-
-The bot claims a signal (`EXECUTING`) *before* sending the order. If that write fails it
-skips the signal — executing without being able to record the outcome would re-execute the
-same signal on the next cycle.
+`{key}` is the symbol with `. $ # [ ] /` replaced by `_`. Obsolete v3 nodes (`pending_signals`, `brave_config`, `bot_config`, `mt5_config`) are removed by `python src/bot.py --cleanup-firebase`.
 
 ---
 
-## Configuration (`config.py` + `.env`)
+## Configuration
 
-Resolution order is **environment variable → `.env` → `config.py` default**. `config.py`
-loads `.env` from the project root at import time via its own `load_dotenv()` (no
-dependency), and never overwrites a variable already set in the environment. Secrets go in
-`.env`; `config.py` holds only non-secret defaults. `validate_config()` runs at startup,
-raising `ConfigError` on values that make trading unsafe and returning warnings for the rest.
+Environment variable → `.env` → `config.py` default. `validate_config()` raises `ConfigError` on unsafe values.
 
 ```
-MT5_LOGIN, MT5_PASSWORD, MT5_SERVER          # broker — all three set = no startup prompt
-                                             # otherwise credentials.py prompts on the terminal;
-                                             # Firebase mt5_config / config.py only when headless
-FIREBASE_DATABASE_URL, FIREBASE_CREDENTIALS, USER_ID
-SYMBOLS, LOT_SIZE, MAX_TRADES               # no fixed-pip SL/TP: Frost sizes SL from
-                                             # TP from MIN_RR, and picks its own H1/M15
-RISK_PER_TRADE_PCT, DAILY_LOSS_LIMIT_PCT
 DEEPSEEK_API_KEY, FINNHUB_API_KEY
-EXECUTION_MODE, SIGNAL_EXPIRY_SECONDS
+FIREBASE_DATABASE_URL, FIREBASE_CREDENTIALS, USER_ID
+MT5_LOGIN, MT5_SERVER (prompt defaults), MT5_PASSWORD (unattended only), MT5_SESSION_HOURS
+SYMBOLS (ALL | comma list), LOT_SIZE, MAX_TRADES, MAX_OPEN_TOTAL
+RISK_PER_TRADE_PCT, DAILY_LOSS_LIMIT_PCT
+PRUNE_MIN_TRADES, PRUNE_MIN_EXPECTANCY_R, PRUNE_MIN_PROFIT_FACTOR
+LOG_DIR
 ```
-
-Never commit `.env`, `config.py` or `serviceAccountKey.json` — all three are in
-`.gitignore`. `.env.example` is the committed template and must stay free of real values.
 
 ---
 
-## Known Constraints and Issues
+## Known Constraints
 
-- **LangChain Pydantic v1 on Python 3.14.** Importing `langgraph` emits
-  `UserWarning: Core Pydantic V1 functionality isn't compatible with Python 3.14 or greater`.
-  Non-blocking today; if LangChain drops v1 support, `graph.py` breaks at import.
-
-- **Broker credentials require a restart.** By design — see Broker Credential Resolution.
-
-- **`mt5_config` stores the password in plaintext.** Realtime Database rules must be
-  scoped to the owning UID.
-
-- **Finnhub general-news is not symbol-specific.** The feed is fetched once and cached for
-  5 minutes, then keyword-filtered per symbol. Without the cache a 60-second loop over
-  three symbols exceeds the free-tier rate limit.
-
-- **MT5 terminal must be running** with Algo Trading enabled, on the same account.
-
-- **Windows only.** The MetaTrader5 Python package has no Linux or macOS build.
+- Cycle time scales with universe size; the bot warns above half a bar.
+- NEWS_BLOCKED / RISK_FAIL / shadow signals have no simulated outcome yet.
+- LangChain's Pydantic v1 warning on Python 3.14 (non-blocking).
+- MT5 terminal must be running with Algo Trading enabled. Windows only.

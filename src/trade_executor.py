@@ -1,9 +1,9 @@
 """
 trade_executor.py — MT5 order placement, validated and logged.
 
-Single execution path for the whole bot. Both the LangGraph EXECUTE node and
-the MANUAL-mode confirmation consumer in bot.py call place_order() so risk
-sizing, price rounding and error handling can never drift apart.
+Single execution path for the whole bot: the LangGraph EXECUTE node is the
+only caller of place_order(), so risk sizing, price rounding and error
+handling live in one place.
 
 Guarantees:
     * Signal fields are validated before anything is sent to the broker
@@ -95,12 +95,21 @@ def calculate_lot(symbol: str, entry: float, sl: float, info, account) -> float:
     if price_risk <= 0:
         raise ExecutionError(f"[{symbol}] Entry equals SL — cannot size position")
 
-    contract_size = getattr(info, "trade_contract_size", 0) or 100_000
-    risk_amount   = max(account.balance, 0) * RISK_PER_TRADE_PCT
+    risk_amount = max(account.balance, 0) * RISK_PER_TRADE_PCT
     if risk_amount <= 0:
         raise ExecutionError(f"[{symbol}] Account balance is {account.balance} — cannot size position")
 
-    lot = risk_amount / (price_risk * contract_size)
+    # Loss per lot in ACCOUNT currency. tick_value is what one tick is worth for
+    # one lot, already converted by the broker. The old price_risk × contract_size
+    # was in the QUOTE currency — right for EURUSD, but it read USDJPY's yen as
+    # dollars and undersized every non-USD-quoted pair by orders of magnitude.
+    tick_size  = getattr(info, "trade_tick_size", 0) or 0
+    tick_value = getattr(info, "trade_tick_value_loss", 0) or getattr(info, "trade_tick_value", 0) or 0
+    if tick_size <= 0 or tick_value <= 0:
+        raise ExecutionError(f"[{symbol}] Broker reports no tick value — cannot size position")
+
+    loss_per_lot = price_risk / tick_size * tick_value
+    lot = risk_amount / loss_per_lot
 
     step = getattr(info, "volume_step", 0.01) or 0.01
     vmin = getattr(info, "volume_min", 0.01) or 0.01
@@ -148,7 +157,7 @@ def _filling_modes(info) -> list[int]:
     return modes
 
 
-def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave Frost") -> dict:
+def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave") -> dict:
     """
     Place a market order for a validated signal.
 

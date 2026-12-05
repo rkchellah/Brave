@@ -1,16 +1,28 @@
 """
 trade_logger.py — Append-only CSV logs. Every CSV Brave writes lives here.
 
-log_signal()         → logs/trade_log.csv                (full setups that leave DETECT)
-log_detect_attempt() → logs/frost_attempts.csv           (every DETECT, including near-misses)
-log_execution()      → logs/trades/trades_YYYY-MM-DD.csv (broker fills, per day)
+log_evaluation()  → logs/evaluations/eval_YYYY-MM-DD.csv  every strategy evaluation,
+                                                          per symbol per M1 bar, with
+                                                          the stage it stopped at and
+                                                          every feature computed
+log_signal()      → logs/trade_log.csv                    every signal that left DETECT:
+                                                          news verdict, risk result,
+                                                          ticket, and — once closed —
+                                                          exit, P&L and R multiple
+log_execution()   → logs/trades/trades_YYYY-MM-DD.csv     broker fills, per day
 
-Exit fields on trade_log stay blank until update_trade_outcome() patches the
-row when the MT5 position closes.
+`signal_id` joins trade_log rows to the evaluation row that produced them, so
+the features at entry can be compared against the R the trade returned:
 
-Paths are anchored to the project root, not the working directory — the bot is
-launched both from the root and from src/, and a relative path silently splits
-the log into two directories that never reconcile against each other.
+    evals  = pd.concat(pd.read_csv(f) for f in glob("logs/evaluations/*.csv"))
+    trades = pd.read_csv("logs/trade_log.csv")
+    df     = trades.merge(evals[evals.stage == "signal"], on="signal_id")
+
+If a CSV's columns change (a new feature, a new field), the existing file is
+renamed to <name>_archive_<timestamp>.csv and a fresh one started — rows are
+never appended under the wrong header.
+
+Paths are anchored to the project root through config.LOG_DIR.
 """
 
 from __future__ import annotations
@@ -23,44 +35,51 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import LOG_DIR as _LOG_DIR
+from strategy import FEATURE_NAMES
 
 log = logging.getLogger(__name__)
 
 LOG_DIR      = Path(_LOG_DIR)
 LOG_PATH     = LOG_DIR / "trade_log.csv"
-ATTEMPT_PATH = LOG_DIR / "frost_attempts.csv"
+EVAL_DIR     = LOG_DIR / "evaluations"
 TRADES_DIR   = LOG_DIR / "trades"
 
 COLUMNS = [
     "timestamp",
+    "signal_id",
+    "strategy",
     "symbol",
     "direction",
     "entry",
     "sl",
     "tp",
     "rr",
-    "deepseek_verdict",
-    "deepseek_reason",
+    "lot",
+    "news_verdict",
+    "news_reason",
     "risk_check_result",
     "outcome",
     "mt5_ticket",
+    "exit_time",
     "exit_price",
     "exit_reason",
     "pnl",
+    "r_multiple",
 ]
 
-ATTEMPT_COLUMNS = [
+EVALUATION_COLUMNS = [
     "timestamp",
     "symbol",
-    "h1_trend",
-    "aoi_distance_pips",
-    "sweep_reclaim",
-    "outcome",
-    "reason",
+    "pair_status",
+    "stage",
+    "direction",
+    "signal_id",
+    *FEATURE_NAMES,
 ]
 
 EXECUTION_COLUMNS = [
     "timestamp",
+    "signal_id",
     "symbol",
     "strategy",
     "direction",
@@ -74,47 +93,39 @@ EXECUTION_COLUMNS = [
     "account_equity",
 ]
 
+_checked_headers: set[Path] = set()
+
+
+def log_evaluation(symbol: str, evaluation: dict, pair_status: str = "") -> None:
+    """One row per strategy evaluation — the raw material for tuning the rules."""
+    features = evaluation.get("features") or {}
+    row = {
+        "timestamp":   datetime.now(timezone.utc).isoformat(),
+        "symbol":      symbol,
+        "pair_status": pair_status,
+        "stage":       evaluation.get("stage", ""),
+        "direction":   evaluation.get("direction", ""),
+        "signal_id":   evaluation.get("signal_id", ""),
+        **{name: features.get(name) for name in FEATURE_NAMES},
+    }
+    path = EVAL_DIR / f"eval_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.csv"
+    _append_row(path, EVALUATION_COLUMNS, row, label="evaluation log")
+
 
 def log_signal(row: dict) -> None:
-    """
-    Append one signal row to logs/trade_log.csv.
-
-    Missing columns are written as empty strings. Extra keys are ignored.
-    Never raises — a log failure must not block trading.
-    """
+    """Append one signal row to logs/trade_log.csv. Never raises."""
     _append_row(LOG_PATH, COLUMNS, row, label="signal log")
-
-
-def log_detect_attempt(row: dict) -> None:
-    """
-    Append one DETECT attempt to logs/frost_attempts.csv.
-
-    Captures near-misses (distance-to-level, missing trigger, wrong regime, etc.)
-    so a week of observation can answer whether the active strategy is too
-    strict. Both Flow and Frost write this same schema.
-    Never raises.
-    """
-    payload = dict(row)
-    if not payload.get("timestamp"):
-        payload["timestamp"] = datetime.now(timezone.utc).isoformat()
-    _append_row(ATTEMPT_PATH, ATTEMPT_COLUMNS, payload, label="detect attempt log")
 
 
 def log_execution(symbol: str, signal: dict, lot: float, ticket: int,
                   price: float, sl: float, tp: float, account) -> None:
-    """
-    Append a broker fill to logs/trades/trades_YYYY-MM-DD.csv.
-
-    Called by trade_executor after a confirmed fill. Never raises — a failed
-    log write must not lose an executed trade.
-    """
+    """Append a broker fill to logs/trades/trades_YYYY-MM-DD.csv. Never raises."""
     path = TRADES_DIR / f"trades_{datetime.now().strftime('%Y-%m-%d')}.csv"
     _append_row(path, EXECUTION_COLUMNS, {
         "timestamp":       datetime.now(timezone.utc).isoformat(),
+        "signal_id":       signal.get("signal_id", ""),
         "symbol":          symbol,
-        # No strategy default: a signal that reached a fill without naming itself
-        # is a bug, and silently stamping it with whichever strategy is current
-        # would hide that in the one CSV that records real money.
+        # No default: a fill that doesn't name its strategy is a bug worth seeing
         "strategy":        signal.get("strategy_name", "unknown"),
         "direction":       signal.get("direction", ""),
         "entry_price":     price,
@@ -128,154 +139,108 @@ def log_execution(symbol: str, signal: dict, lot: float, ticket: int,
     }, label="execution log")
 
 
+def r_multiple(direction: str, entry, sl, exit_price) -> float | None:
+    """
+    Result in units of initial risk: +1.5 is a full 1.5R target, -1 a full stop.
+
+    R, not money, is what makes pairs comparable — the lot cap means a dollar
+    risked on USDJPY and on EURUSD are rarely the same dollar.
+    """
+    try:
+        entry, sl, exit_price = float(entry), float(sl), float(exit_price)
+    except (TypeError, ValueError):
+        return None
+    risk = abs(entry - sl)
+    if risk <= 0:
+        return None
+    move = exit_price - entry if str(direction).upper() == "BUY" else entry - exit_price
+    return round(move / risk, 3)
+
+
 def update_trade_outcome(
     mt5_ticket: int | str,
     exit_price: float | str = "",
     exit_reason: str = "",
     pnl: float | str = "",
-) -> bool:
+    exit_time: str = "",
+) -> dict | None:
     """
-    Patch exit fields on the row matching mt5_ticket.
-
-    Rewrites the CSV atomically. Returns True if a row was updated.
-    Call this when a position closes (SL/TP/manual) — exit data is not
-    known at signal time.
+    Patch exit fields on the row matching mt5_ticket. Returns the updated row,
+    or None if no row matched or the rewrite failed.
     """
     ticket = str(mt5_ticket).strip()
     if not ticket or ticket in ("0", "None"):
-        return False
+        return None
 
     rows = _read_rows(LOG_PATH)
     if not rows:
-        return False
+        return None
 
-    updated = False
-    for row in rows:
-        if str(row.get("mt5_ticket", "")).strip() != ticket:
-            continue
-        row["exit_price"]  = _cell(exit_price)
-        row["exit_reason"] = _cell(exit_reason)
-        row["pnl"]         = _cell(pnl)
-        updated = True
-        break  # First match — tickets are unique per fill
+    target = next((r for r in rows if str(r.get("mt5_ticket", "")).strip() == ticket), None)
+    if target is None:
+        return None
 
-    if not updated:
-        return False
+    target["exit_time"]   = _cell(exit_time) or datetime.now(timezone.utc).isoformat()
+    target["exit_price"]  = _cell(exit_price)
+    target["exit_reason"] = _cell(exit_reason)
+    target["pnl"]         = _cell(pnl)
+    r = r_multiple(target.get("direction"), target.get("entry"), target.get("sl"), exit_price)
+    target["r_multiple"]  = "" if r is None else str(r)
 
     try:
         _rewrite(rows, LOG_PATH, COLUMNS)
-        return True
+        return target
     except (OSError, csv.Error) as e:
         log.error(f"[trade_logger] Could not update ticket {ticket}: {e}")
-        return False
+        return None
 
 
 def list_open_fills() -> list[dict]:
     """Rows that have an MT5 ticket but no exit yet — waiting for SL/TP/close."""
     rows = _read_rows(LOG_PATH) or []
-
-    open_fills: list[dict] = []
-    for row in rows:
-        ticket = str(row.get("mt5_ticket", "")).strip()
-        if not ticket or ticket in ("0", "None"):
-            continue
-        if str(row.get("exit_price", "")).strip():
-            continue
-        open_fills.append({
-            "ticket": str(ticket),
+    return [
+        {
+            "ticket": str(row.get("mt5_ticket", "")).strip(),
             "sl":     str(row.get("sl", "")).strip(),
             "tp":     str(row.get("tp", "")).strip(),
-        })
-    return open_fills
-
-
-def attach_ticket(symbol: str, mt5_ticket: int | str, outcome: str = "EXECUTED",
-                  sl: float | str | None = None, tp: float | str | None = None) -> bool:
-    """
-    Attach a ticket to the HITL row this fill came from (manual confirm path).
-
-    Graph writes outcome=HITL with a blank ticket; bot.py calls this after
-    the user confirms and place_order succeeds.
-
-    Pass the confirmed signal's sl/tp whenever they are known. Matching on
-    "latest HITL row for the symbol" alone mis-attributes the ticket when more
-    than one signal is queued on that symbol — the newest row wins even though
-    the user confirmed an older one, so tickets, exit prices and P&L all land on
-    the wrong signals. Levels disambiguate; the newest-row rule is the fallback.
-    """
-    ticket = str(mt5_ticket).strip()
-    if not ticket or ticket in ("0", "None"):
-        return False
-
-    return _patch_latest_hitl(symbol, mt5_ticket=ticket, outcome=outcome, sl=sl, tp=tp)
-
-
-def mark_hitl_outcome(symbol: str, outcome: str) -> bool:
-    """Update the latest HITL row for symbol when confirm/reject fails or expires."""
-    return _patch_latest_hitl(symbol, outcome=outcome)
-
-
-def _patch_latest_hitl(symbol: str, mt5_ticket: str | None = None, outcome: str | None = None,
-                       sl: float | str | None = None, tp: float | str | None = None) -> bool:
-    rows = _read_rows(LOG_PATH)
-    if not rows:
-        return False
-
-    candidates = [
-        row for row in rows
-        if str(row.get("symbol", "")).upper() == str(symbol).upper()
-        and str(row.get("outcome", "")).upper() == "HITL"
-        and not str(row.get("mt5_ticket", "")).strip()
+        }
+        for row in rows
+        if str(row.get("mt5_ticket", "")).strip() not in ("", "0", "None")
+        and not str(row.get("exit_price", "")).strip()
     ]
-    if not candidates:
-        return False
 
-    target = _match_by_levels(candidates, sl, tp) or candidates[-1]
 
-    if mt5_ticket is not None:
-        target["mt5_ticket"] = mt5_ticket
-    if outcome is not None:
-        target["outcome"] = outcome
+def closed_trades() -> list[dict]:
+    """Every trade_log row with a recorded exit — the input to pair statistics."""
+    rows = _read_rows(LOG_PATH) or []
+    return [r for r in rows if str(r.get("exit_price", "")).strip()]
 
+
+# ── File handling ─────────────────────────────────────────────────────
+def _ensure_header(path: Path, columns: list[str]) -> None:
+    """Archive a file whose header no longer matches, once per path per process."""
+    if path in _checked_headers:
+        return
+    _checked_headers.add(path)
+    if not path.exists() or path.stat().st_size == 0:
+        return
     try:
-        _rewrite(rows, LOG_PATH, COLUMNS)
-        return True
-    except (OSError, csv.Error) as e:
-        log.error(f"[trade_logger] Could not patch HITL row for {symbol}: {e}")
-        return False
-
-
-def _match_by_levels(candidates: list[dict], sl, tp) -> dict | None:
-    """
-    The candidate row whose SL and TP match this fill, or None.
-
-    Levels are rounded to the symbol's digits before the order is sent, so the
-    true row is within a fraction of a pip; a looser match is a different signal
-    and it is safer to fall back than to attach a ticket to the wrong trade.
-    """
-    if sl is None or tp is None:
-        return None
-    try:
-        want_sl, want_tp = float(sl), float(tp)
-    except (TypeError, ValueError):
-        return None
-
-    best, best_err = None, None
-    for row in candidates:
-        try:
-            err = abs(float(row.get("sl") or 0) - want_sl) + abs(float(row.get("tp") or 0) - want_tp)
-        except (TypeError, ValueError):
-            continue
-        if best_err is None or err < best_err:
-            best, best_err = row, err
-
-    tolerance = max(abs(want_sl), abs(want_tp), 1.0) * 1e-4
-    return best if best_err is not None and best_err <= tolerance else None
+        with path.open("r", newline="", encoding="utf-8") as f:
+            header = next(csv.reader(f), [])
+    except (OSError, csv.Error, UnicodeDecodeError):
+        header = []
+    if header == columns:
+        return
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    archive = path.with_name(f"{path.stem}_archive_{stamp}{path.suffix}")
+    path.replace(archive)
+    log.warning(f"[trade_logger] {path.name} columns changed — old file archived as {archive.name}")
 
 
 def _append_row(path: Path, columns: list[str], row: dict, *, label: str) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_header(path, columns)
         is_new = not path.exists() or path.stat().st_size == 0
         payload = {col: _cell(row.get(col)) for col in columns}
 
@@ -293,6 +258,11 @@ def _read_rows(path: Path) -> list[dict] | None:
     try:
         if not path.exists():
             return None
+        if path == LOG_PATH:
+            # An old-schema trade_log is archived rather than misread
+            _ensure_header(path, COLUMNS)
+            if not path.exists():
+                return None
         with path.open("r", newline="", encoding="utf-8") as f:
             return list(csv.DictReader(f))
     except (OSError, csv.Error, UnicodeDecodeError) as e:
@@ -301,13 +271,7 @@ def _read_rows(path: Path) -> list[dict] | None:
 
 
 def _rewrite(rows: list[dict], path: Path, columns: list[str]) -> None:
-    """
-    Atomic rewrite so a crash mid-write doesn't truncate the log.
-
-    path and columns are required, never defaulted: a default would bind the
-    module-level LOG_PATH at definition time, so a caller that thought it had
-    redirected the log would still overwrite the real one.
-    """
+    """Atomic rewrite so a crash mid-write doesn't truncate the log."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f"{path.stem}_", suffix=".csv", dir=str(path.parent))
     try:

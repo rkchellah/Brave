@@ -85,8 +85,6 @@ The bot logs into the same account the terminal uses.
 
 ## Step 6 — Configuration
 
-Create `config.py` in the project root (it is gitignored — never commit it):
-
 Secrets live in `.env`, not in `config.py`. Copy the template and fill it in:
 
 ```powershell
@@ -116,23 +114,41 @@ environment variable  >  .env  >  config.py default
 Both `.env` and `config.py` are gitignored; `.env.example` is committed as the
 template, so never put a real key in it.
 
-`EXECUTION_MODE=MANUAL` is a good starting point — switch to AUTO once verified.
+There is no MANUAL mode: every signal that passes the news gate and risk checks
+is executed. Use a DEMO account until the data proves an edge — the startup log
+says DEMO or LIVE.
+
+Create config.py from the template (it is gitignored):
+
+```powershell
+Copy-Item config.example.py config.py
+```
 
 Broker credentials
 ------------------
-The bot does not keep the broker password anywhere. On every start it prompts:
+The bot does not keep the broker password unless you ask it to. At startup it prompts:
 
     ============================================================
      Broker credentials — not stored, required each run
     ============================================================
      MT5 login [12345678]:            <- Enter accepts the config.py default
      MT5 server [RoboForex-Demo]:     <- Enter accepts the config.py default
-     MT5 password (hidden):           <- not echoed, never written to disk
+     MT5 password (hidden):           <- not echoed
      Password fingerprint: 041950108311
+     Remember on this PC for 12 hours? [Y/n]:
 
 The fingerprint is a salted SHA-256 of the password, truncated. It cannot be
 turned back into the password; it exists so you can confirm you typed the same
 password as the previous run (the same line appears in the log).
+
+Answer Y and restarts (including after Ctrl+C) skip the prompt until the session
+expires. It is encrypted with Windows DPAPI — readable only by your Windows user on
+this PC — and kept in %LOCALAPPDATA%\Brave\mt5_session.bin, outside the repo. A
+failed login deletes it. To clear it early:
+
+    & ".\.venv\Scripts\python.exe" src/bot.py --logout
+
+Set MT5_SESSION_HOURS in .env to change the length (0 turns saving off).
 
 The password itself cannot be stored hashed — MT5 authenticates with the real
 secret, so a hash would be useless to log in with.
@@ -155,43 +171,37 @@ Verify the config parses and validates:
 
 ---
 
-## Step 7 — Seed Broker Credentials (optional)
-
-Pushes your `config.py` broker values into Firebase so the mobile app has something to
-edit. The bot falls back to `config.py` if you skip this.
-
-```powershell
-& ".\.venv\Scripts\python.exe" src/seed_mt5_config.py
-```
-
-The script refuses to overwrite an existing node without `--force`. It can be deleted once
-the node exists.
-
----
-
-## Step 8 — Run
+## Step 7 — Run
 
 ```powershell
 & ".\.venv\Scripts\python.exe" src/bot.py
 ```
 
-Expected output:
+Expected output (shape only — numbers depend on your account):
 
 ```
-INFO: INITIALIZING Brave v3.0
+INFO: INITIALIZING Brave v4.0 — strategy MTF-M1 1.0-baseline
 INFO: Firebase connected — command listener active
-INFO: MT5 credentials source: Firebase | Login: 12345678 | Server: RoboForex-Demo
-INFO: MT5 connected — Account: 12345678 | Balance: $350.00
+INFO: MT5 credentials source: terminal prompt | Login: 12345678 | Server: RoboForex-Demo
+INFO: MT5 connected — Account: <login> (DEMO) | Balance: $<balance>
+INFO: Universe: <N> symbols — <list of forex pairs on your account>
 INFO: Brave bot ready
 INFO: Health check PASSED
-INFO: Selected pairs: EURUSD, GBPUSD, XAUUSD
 ```
 
-The bot starts paused. Press START in the mobile app to begin trading.
+The bot resumes the run state the app last set (START/STOP). Every minute it logs
+one cycle line: `Cycle: <pairs> pairs in <seconds>s — <n> signal(s), <n> executed, <n> paused for news`.
+
+Useful commands:
+
+```powershell
+& ".\.venv\Scripts\python.exe" src/bot.py --pairs          # per-pair performance
+& ".\.venv\Scripts\python.exe" src/bot.py --enable EURJPY   # re-enable a pruned pair
+```
 
 ---
 
-## Step 9 — Mobile App
+## Step 8 — Mobile App
 
 ```powershell
 cd brave-app
@@ -199,8 +209,9 @@ npm install --legacy-peer-deps
 eas build --platform android --profile preview
 ```
 
-Install the APK. Update `FIREBASE_CONFIG` and `USER_ID` at the top of `App.js` to match
-your Firebase project.
+Install the APK and sign in with the Firebase account whose UID is USER_ID. Update
+`FIREBASE_CONFIG` at the top of `App.js` to match your Firebase project. The app is
+for monitoring; the Firebase nodes it can read are listed in README.md.
 
 ---
 
@@ -219,17 +230,12 @@ retry — the bot makes 3 attempts before giving up.
 
 **`MT5 login failed`**
 Wrong login/password/server. The log line above it names the source
-(`terminal prompt`, `environment`, `Firebase` or `config.py fallback`) and shows the
+(`terminal prompt`, `saved session` or `environment`) and shows the
 password fingerprint — compare it with a run that worked to see if you mistyped.
 
 **`Broker credentials incomplete`**
 The bot had no terminal to prompt on and no usable stored credentials. Run it from a
 console, or set MT5_LOGIN, MT5_PASSWORD and MT5_SERVER in the environment.
-
-**`MT5 credentials source: config.py fallback` when you expected Firebase**
-The `mt5_config` node is missing a field. All three of login, password and server must be
-present and valid, or the bot deliberately falls back. Note this path is only reached on
-an unattended run — a terminal run always prompts.
 
 **`Account reports trading NOT allowed`**
 Algo Trading is off in the terminal, or the broker disabled trading on the account.
@@ -240,13 +246,18 @@ Known and non-blocking. Emitted by LangChain on import.
 **`All markets closed — skipping`**
 No symbol reported a fresh tick. Normal at weekends.
 
-**Signal appears in the app but no order is placed**
-MANUAL mode is active, or news sentiment was UNCERTAIN. Confirm the signal in the app.
+**A signal was logged but no order was placed**
+Check the `outcome` column in logs/trade_log.csv: NEWS_BLOCKED (DeepSeek said OPPOSE),
+RISK_FAIL (open-trade cap or daily loss limit — see risk_check_result), or
+EXECUTION_FAILED (broker rejection — see the Activity alerts or brave_bot.log).
+
+**`Cycle took over half a bar`**
+Too many pairs for one minute. Set SYMBOLS in .env to a shorter comma list.
 
 ---
 
 ## Notes
 
 - MT5 must stay running while the bot runs — the Python API is a client of the terminal
-- Trades are logged to `logs/trades/trades_YYYY-MM-DD.csv` and to Firebase `alerts/`
+- Evaluations: `logs/evaluations/`; signals and outcomes: `logs/trade_log.csv`; fills: `logs/trades/`
 - `config.py` and `serviceAccountKey.json` are gitignored — verify before every push

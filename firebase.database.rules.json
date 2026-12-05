@@ -11,13 +11,6 @@
         "brave_config": {
           "execution_mode": {
             ".write": "auth != null && auth.uid === $uid && (newData.val() === 'AUTO' || newData.val() === 'MANUAL')"
-          },
-          "strategy_config": {
-            "frost": {
-              "enabled": {
-                ".write": "auth != null && auth.uid === $uid && newData.isBoolean()"
-              }
-            }
           }
         },
         "pending_signals": {

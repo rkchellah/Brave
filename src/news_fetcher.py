@@ -37,6 +37,43 @@ SYMBOL_KEYWORDS: dict[str, list[str]] = {
 
 DEFAULT_KEYWORDS = ["forex", "currency", "dollar", "central bank"]
 
+# Per-currency vocabulary, used to build keywords for symbols discovered at
+# runtime (any pair the account offers), so they get relevant headlines rather
+# than the generic DEFAULT_KEYWORDS.
+CURRENCY_KEYWORDS: dict[str, list[str]] = {
+    "USD": ["dollar", "Fed", "FOMC", "Powell", "Treasury"],
+    "EUR": ["euro", "EUR", "ECB", "eurozone", "Lagarde"],
+    "GBP": ["pound", "sterling", "GBP", "Bank of England", "BoE"],
+    "JPY": ["yen", "JPY", "Bank of Japan", "BoJ"],
+    "CHF": ["Swiss franc", "CHF", "SNB"],
+    "CAD": ["Canadian dollar", "loonie", "CAD", "Bank of Canada", "oil", "crude"],
+    "AUD": ["Australian dollar", "aussie", "AUD", "RBA"],
+    "NZD": ["New Zealand dollar", "kiwi", "NZD", "RBNZ"],
+    "XAU": ["gold", "XAU", "bullion", "safe haven"],
+    "XAG": ["silver", "XAG"],
+    "CNH": ["yuan", "renminbi", "PBOC", "China"],
+    "SEK": ["krona", "Riksbank", "Sweden"],
+    "NOK": ["krone", "Norges", "Norway"],
+    "MXN": ["peso", "Banxico", "Mexico"],
+    "ZAR": ["rand", "SARB", "South Africa"],
+    "TRY": ["lira", "Turkey"],
+    "SGD": ["Singapore dollar", "MAS"],
+    "HKD": ["Hong Kong dollar", "HKMA"],
+    "PLN": ["zloty", "Poland"],
+}
+
+
+def register_symbol(symbol: str, base: str, quote: str) -> None:
+    """Build headline keywords for a runtime-discovered symbol from its currencies."""
+    key = symbol.upper()
+    if key in SYMBOL_KEYWORDS:
+        return
+    words: list[str] = []
+    for ccy in (base, quote):
+        words += CURRENCY_KEYWORDS.get(str(ccy).upper(), [str(ccy).upper()] if ccy else [])
+    if words:
+        SYMBOL_KEYWORDS[key] = list(dict.fromkeys(words))
+
 # ── Module-level feed cache (the bot is multi-threaded via Firebase listeners)
 _cache_lock: threading.Lock = threading.Lock()
 _cached_feed: list[dict[str, Any]] = []

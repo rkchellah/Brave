@@ -48,6 +48,23 @@ SYMBOL_CURRENCIES: dict[str, list[str]] = {
 }
 
 
+def register_symbol(symbol: str, currencies: list[str]) -> None:
+    """
+    Map a symbol discovered at runtime to the currencies whose events pause it.
+
+    The bot trades whatever the account offers, including crosses and broker
+    suffixes (EURUSD.r) no static table can anticipate. MT5 reports each
+    symbol's base and profit currency, so the bot registers those at startup
+    and the filter never falls open on an unknown name.
+    """
+    key = symbol.upper()
+    if key in SYMBOL_CURRENCIES:
+        return
+    cleaned = [c.upper() for c in currencies if c]
+    if cleaned:
+        SYMBOL_CURRENCIES[key] = list(dict.fromkeys(cleaned))
+
+
 def unmapped_symbols(symbols: list[str]) -> list[str]:
     """
     Symbols with no SYMBOL_CURRENCIES entry — the news filter cannot gate these.

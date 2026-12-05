@@ -1,21 +1,30 @@
 """
-bot.py — Brave v3.0 runtime.
+bot.py — Brave v4 runtime.
 
 Owns everything around the LangGraph pipeline: MT5 and Firebase connections,
-market/session state, pair selection, health checks and the main loop.
-The trading decision itself lives in graph.py; order placement lives in
+the trading universe, pair pruning, health checks and the main loop. The
+trading decision lives in graph.py and strategy.py; order placement in
 trade_executor.py.
 
-Each main loop iteration:
-    1. Refresh fast status (balance/equity/positions) for the mobile app
-       and back-fill trade_log.csv exits from MT5 history when a ticket closes
-    2. Every CHECK_INTERVAL seconds:
-       a. Health check (every HEALTH_CHECK_INTERVAL)
-       b. Consume signals the user confirmed in the app (MANUAL mode)
-       c. Daily loss limiter
-       d. Re-score tradable pairs (every PAIR_REFRESH_INTERVAL)
-       e. Run the graph on each open pair that passes the news filter
-          and is under MAX_TRADES (position+order count — same source as RISK_CHECK)
+The bot trades every forex pair the account offers (SYMBOLS=ALL), evaluates
+each one on every closed M1 bar, and lets pair_stats.py disable pairs whose
+results don't hold up. The phone app only monitors — and can Stop/Start.
+
+Main loop:
+    every second   fast status (balance/equity/positions) for the app
+    every 15 s     back-fill exits of closed trades → R multiple → pair stats
+                   → disable failing pairs → publish pair_performance
+    each new M1    (2 s after the bar closes) run the graph on every open pair
+    every 10 min   health check
+    every hour     re-discover the universe (new symbols, trade-mode changes)
+
+CLI:
+    python src/bot.py                    run
+    python src/bot.py --pairs            per-pair performance table
+    python src/bot.py --enable EURJPY    put a disabled pair back in play
+    python src/bot.py --disable EURJPY   take a pair out by hand
+    python src/bot.py --logout           forget the saved broker session
+    python src/bot.py --cleanup-firebase delete nodes the v3 app used (incl. mt5_config)
 """
 
 import logging
@@ -24,53 +33,50 @@ import os
 import sys
 import time as time_module
 import traceback
-import uuid
 from datetime import datetime, timedelta, timezone
 
 import MetaTrader5 as mt5
 import firebase_admin
-import numpy as np
 from firebase_admin import credentials, db
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from config import (  # noqa: E402
     DAILY_LOSS_LIMIT_PCT,
-    EXECUTION_MODE,
     FIREBASE_CREDENTIALS,
     FIREBASE_DATABASE_URL,
     LOG_DIR,
     LOT_SIZE,
+    MAX_OPEN_TOTAL,
     MAX_TRADES,
     MT5_LOGIN,
     MT5_PASSWORD,
     MT5_SERVER,
-    SIGNAL_EXPIRY_SECONDS,
+    PRUNE_MIN_EXPECTANCY_R,
+    PRUNE_MIN_PROFIT_FACTOR,
+    PRUNE_MIN_TRADES,
     SYMBOLS,
     USER_ID,
     ConfigError,
     validate_config,
 )
 import credentials as mt5_credentials  # noqa: E402
+import news_fetcher  # noqa: E402
 import news_filter  # noqa: E402
-from frost import Frost  # noqa: E402
 from graph import run_brave_graph  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
+from pair_stats import PairBook, _fb_key  # noqa: E402
 from risk import daily_loss_limit_hit, session_metrics  # noqa: E402
-from trade_executor import place_order  # noqa: E402
-from trade_logger import (  # noqa: E402
-    attach_ticket,
-    list_open_fills,
-    log_detect_attempt,
-    mark_hitl_outcome,
-    update_trade_outcome,
-)
+from strategy import Strategy  # noqa: E402
+from trade_logger import list_open_fills, log_evaluation, update_trade_outcome  # noqa: E402
 
-BOT_VERSION = "Brave v3.0"
+BOT_VERSION = "Brave v4.0"
+
+# Firebase nodes the v3 app used for trading from the phone. v4 never reads
+# them; --cleanup-firebase removes them (mt5_config held a plaintext password).
+OBSOLETE_FIREBASE_NODES = ("pending_signals", "brave_config", "bot_config", "mt5_config")
 
 # ── Logging — rotating daily, keep 7 days ─────────────────────────────
-# LOG_DIR is project-root anchored: launching from src/ used to write a second,
-# unreconciled brave_bot.log into src/logs.
 os.makedirs(LOG_DIR, exist_ok=True)
 _log_handler = logging.handlers.TimedRotatingFileHandler(
     filename=os.path.join(LOG_DIR, "brave_bot.log"),
@@ -94,79 +100,55 @@ def _exit_reason_from_levels(price: float, sl: str, tp: str) -> str:
         sl_f, tp_f = float(sl), float(tp)
     except (TypeError, ValueError):
         return "CLOSED"
-    if abs(float(price) - sl_f) <= abs(float(price) - tp_f):
-        return "SL"
-    return "TP"
+    return "SL" if abs(float(price) - sl_f) <= abs(float(price) - tp_f) else "TP"
 
 
 class BraveBot:
-    CHECK_INTERVAL        = 60     # seconds between signal checks
-    HEALTH_CHECK_INTERVAL = 600    # seconds between health checks
-    PAIR_REFRESH_INTERVAL = 3600   # seconds between pair re-scoring
-    MARKET_CACHE_SECONDS  = 60     # market status cache lifetime
-    MT5_RETRY_ATTEMPTS    = 3      # connection attempts at startup
-    RECONCILE_INTERVAL    = 15     # seconds between trade_log exit backfills
-
-    # Marker proving the flow->frost strategy_config migration has completed on
-    # this database. Lives at the top level of brave_config, deliberately NOT
-    # inside strategy_config — the point is that it cannot be confused with, or
-    # satisfied by, strategy data that exists for unrelated reasons.
-    MIGRATION_FLAG = "strategy_config_migrated_v1"
-
-    # Operator-resolved cap for that migration. This database held
-    # flow.max_trades=1 (live) and a stale frost.max_trades=3 (pre-QuantifyX,
-    # disabled); resolved to 1 on 2026-08-24 — flow's value, set deliberately on
-    # the strategy that was actually running. None means "no decision recorded":
-    # a disagreement then aborts the migration instead of guessing a risk limit.
-    MIGRATION_MAX_TRADES: int | None = 1
+    BAR_SECONDS            = 60     # M1 — the execution timeframe
+    BAR_CLOSE_DELAY        = 2      # seconds after the bar closes before evaluating
+    HEALTH_CHECK_INTERVAL  = 600
+    UNIVERSE_REFRESH       = 3600
+    MARKET_CACHE_SECONDS   = 60
+    MT5_RETRY_ATTEMPTS     = 3
+    RECONCILE_INTERVAL     = 15
 
     def __init__(self):
         # firebase_enabled MUST be set first — the Firebase listener thread
         # can fire before __init__ completes and call _update_status.
-        self.firebase_enabled      = False
-        self.is_running            = False
-        self.last_health_check     = datetime.now()
-        self.last_market_check     = None
-        self.last_pair_refresh     = None
-        self.market_status_cache   = {}
-        self.active_pairs          = []
-        self.execution_mode        = EXECUTION_MODE
-        self._mt5_credentials      = None   # (login, password, server, source), resolved at startup
-        self._last_health          = None   # previous health dict — for AutoTrading edge alerts
-        self._last_reconcile_at    = 0.0
-        self._stored_status        = None   # bot_status as it was before this process wrote to it
+        self.firebase_enabled     = False
+        self.is_running           = False
+        self.last_health_check    = datetime.now()
+        self.last_market_check    = None
+        self.last_universe_check  = 0.0
+        self.market_status_cache  = {}
+        self.universe: list[str]  = []
+        self._mt5_credentials     = None
+        self._last_health         = None
+        self._last_reconcile_at   = 0.0
+        self._stored_status       = None
 
         self.news_filter = NewsFilter()
+        self.pairs       = PairBook()
 
         log.info("=" * 60)
-        log.info(f"INITIALIZING {BOT_VERSION}")
+        log.info(f"INITIALIZING {BOT_VERSION} — strategy {Strategy.NAME} {Strategy.VERSION}")
         log.info("=" * 60)
 
         for warning in validate_config():
             log.warning(f"Config: {warning}")
 
-        # An unmapped symbol fails open — it trades straight through high-impact
-        # news windows. Surface it at startup rather than per-cycle in the noise.
-        unmapped = news_filter.unmapped_symbols(SYMBOLS)
-        if unmapped:
-            log.warning(
-                f"News filter has no currency mapping for {', '.join(unmapped)} — "
-                "these symbols will NOT be paused around high-impact events"
-            )
-
-        # Firebase comes up first for remote control. Broker credentials remain
-        # local-only (environment or terminal prompt).
         self.firebase_enabled = self._init_firebase()
         if not self.firebase_enabled:
-            log.warning("Firebase disabled — running in LOCAL MODE (no app control, AUTO only)")
+            log.warning("Firebase disabled — running in LOCAL MODE (no app monitoring)")
 
         if not self._init_mt5():
             raise RuntimeError("MT5 initialization failed — see log for details")
 
+        self._refresh_universe(force=True)
         log.info("Brave bot ready")
 
     # ═══════════════════════════════════════════════════════════════
-    # INITIALIZATION
+    # BROKER CREDENTIALS
     # ═══════════════════════════════════════════════════════════════
 
     def _resolve_mt5_credentials(self) -> tuple[int, str, str, str]:
@@ -174,30 +156,27 @@ class BraveBot:
         Broker credentials, resolved once per process and cached.
 
         A mid-run reconnect must reuse the same account — silently switching
-        brokers while positions are open would leave them unmonitored. Changing
-        the account therefore requires a bot restart, which is what the app
-        tells the user.
+        brokers while positions are open would leave them unmonitored.
         """
         if self._mt5_credentials is None:
             self._mt5_credentials = self._read_mt5_credentials()
         return self._mt5_credentials
 
     def _read_mt5_credentials(self) -> tuple[int, str, str, str]:
-        """
-        Environment or terminal prompt first, then Firebase, then config.py.
-
-        The password is not stored anywhere on this machine: it is typed at
-        startup with echo off, or supplied by MT5_PASSWORD for unattended runs.
-        The remote/config paths are the last resort for a headless run with no
-        environment set, and Firebase wins there only when login, password and
-        server are all present and usable — a half-filled node would otherwise
-        lock the bot out of the account with no way to recover from the app.
-
-        Returns (login, password, server, source). The password is never logged.
-        """
+        """Environment, then saved session, then terminal prompt. Never Firebase."""
         from_env = mt5_credentials.env_credentials()
         if from_env is not None:
             return from_env
+
+        saved = mt5_credentials.load_session()
+        if saved is not None:
+            creds, expires_at = saved
+            log.info(
+                "Using saved broker session (expires "
+                f"{datetime.fromtimestamp(expires_at).strftime('%Y-%m-%d %H:%M')}) "
+                "— run with --logout to clear it"
+            )
+            return creds
 
         if mt5_credentials.can_prompt():
             return mt5_credentials.prompt_credentials(
@@ -205,53 +184,8 @@ class BraveBot:
                 default_server=MT5_SERVER,
             )
 
-        # Do not fetch broker passwords from Firebase. A headless process must
-        # be configured with MT5_* through its OS/service secret store; the
-        # empty password below causes startup to fail closed otherwise.
+        # Headless with nothing configured: the empty password fails closed
         return MT5_LOGIN, MT5_PASSWORD, MT5_SERVER, "local configuration"
-
-        log.warning(
-            "No terminal to prompt on and MT5_LOGIN/MT5_PASSWORD/MT5_SERVER not all set "
-            "— falling back to stored credentials"
-        )
-
-        fallback = (MT5_LOGIN, MT5_PASSWORD, MT5_SERVER, "config.py fallback")
-
-        if not self.firebase_enabled:
-            return fallback
-
-        try:
-            remote = self.mt5_config_ref.get()
-        except Exception as e:
-            log.warning(f"Could not read mt5_config from Firebase ({e}) — using config.py fallback")
-            return fallback
-
-        if not isinstance(remote, dict) or not remote:
-            log.info("No mt5_config in Firebase — using config.py fallback")
-            return fallback
-
-        raw_login  = remote.get("login")
-        password   = str(remote.get("password") or "").strip()
-        server     = str(remote.get("server") or "").strip()
-
-        try:
-            login = int(str(raw_login).strip())
-        except (TypeError, ValueError):
-            login = 0
-
-        missing = [
-            name for name, ok in (
-                ("login", login > 0), ("password", bool(password)), ("server", bool(server)),
-            ) if not ok
-        ]
-        if missing:
-            log.warning(
-                f"mt5_config in Firebase is incomplete (missing/invalid: {', '.join(missing)}) "
-                "— using config.py fallback"
-            )
-            return fallback
-
-        return login, password, server, "Firebase"
 
     def _init_mt5(self) -> bool:
         """Connect to MT5, retrying briefly — the terminal is often still booting."""
@@ -269,19 +203,27 @@ class BraveBot:
             f"| Password fingerprint: {fingerprint}"
         )
 
+        login_rejected = False
         for attempt in range(1, self.MT5_RETRY_ATTEMPTS + 1):
             try:
                 if not mt5.initialize():
                     log.error(f"MT5 initialize failed (attempt {attempt}): {mt5.last_error()}")
                 elif not mt5.login(login, password=password, server=server):
                     log.error(f"MT5 login failed (attempt {attempt}): {mt5.last_error()}")
+                    login_rejected = True
                     mt5.shutdown()
                 else:
                     info = mt5.account_info()
                     if info is None:
                         log.error(f"MT5 connected but account info unavailable (attempt {attempt})")
                     else:
-                        log.info(f"MT5 connected — Account: {info.login} | Balance: ${info.balance:.2f}")
+                        demo = info.trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)
+                        log.info(
+                            f"MT5 connected — Account: {info.login} "
+                            f"({'DEMO' if demo else 'LIVE'}) | Balance: ${info.balance:.2f}"
+                        )
+                        if not demo:
+                            log.warning("LIVE account — every signal places a real order")
                         if not info.trade_allowed:
                             log.warning("Account reports trading NOT allowed — orders will be rejected")
                         return True
@@ -291,16 +233,24 @@ class BraveBot:
             if attempt < self.MT5_RETRY_ATTEMPTS:
                 time_module.sleep(5)
 
+        if (login_rejected and source == mt5_credentials.SESSION_SOURCE
+                and mt5_credentials.clear_session()):
+            # A changed broker password would otherwise fail every restart
+            # until expiry; dropping the session brings the prompt back.
+            log.warning("Saved broker session did not log in — cleared; you will be prompted next run")
         return False
 
     def _reconnect_mt5(self) -> bool:
-        """Re-establish a dropped terminal connection mid-run."""
         log.warning("MT5 connection lost — attempting to reconnect...")
         try:
             mt5.shutdown()
         except Exception:
             pass
         return self._init_mt5()
+
+    # ═══════════════════════════════════════════════════════════════
+    # FIREBASE
+    # ═══════════════════════════════════════════════════════════════
 
     def _init_firebase(self) -> bool:
         if not os.path.exists(FIREBASE_CREDENTIALS):
@@ -313,34 +263,37 @@ class BraveBot:
                 firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DATABASE_URL})
 
             base = f"users/{USER_ID}"
-            self.config_ref          = db.reference(f"{base}/bot_config")
-            self.brave_config_ref    = db.reference(f"{base}/brave_config")
-            self.status_ref          = db.reference(f"{base}/bot_status")
-            self.command_ref         = db.reference(f"{base}/commands")
-            self.health_ref          = db.reference(f"{base}/health")
-            self.alerts_ref          = db.reference(f"{base}/alerts")
-            self.pending_signals_ref = db.reference(f"{base}/pending_signals")
-            self.news_analysis_ref   = db.reference(f"{base}/news_analysis")
-            self.market_status_ref   = db.reference(f"{base}/market_status")
-
-            self.config_ref.get()  # connection test — raises if unreachable
-
-            self._seed_defaults()
+            self.status_ref        = db.reference(f"{base}/bot_status")
+            self.command_ref       = db.reference(f"{base}/commands")
+            self.health_ref        = db.reference(f"{base}/health")
+            self.alerts_ref        = db.reference(f"{base}/alerts")
+            self.news_analysis_ref = db.reference(f"{base}/news_analysis")
+            self.market_status_ref = db.reference(f"{base}/market_status")
+            self.pair_perf_ref     = db.reference(f"{base}/pair_performance")
+            self.strategy_ref      = db.reference(f"{base}/strategy")
 
             # Snapshot the run state the app left behind BEFORE anything writes
-            # to bot_status — run() resumes from this. Reading it later would
-            # only ever see this process's own initialization write.
+            # to bot_status — run() resumes from it. Also the connection test.
             self._stored_status = self.status_ref.get()
 
-            # Listeners run on background threads; both handlers swallow their
-            # own exceptions so an SSE hiccup can't kill the stream.
             self.command_ref.listen(self._handle_command)
-            self.brave_config_ref.listen(self._handle_config_change)
 
-            self._update_status({
-                "bot_version":     BOT_VERSION,
-                "active_strategy": "frost",
+            self.strategy_ref.set({
+                **Strategy.describe(),
+                "pruning": {
+                    "min_trades":        PRUNE_MIN_TRADES,
+                    "min_expectancy_r":  PRUNE_MIN_EXPECTANCY_R,
+                    "min_profit_factor": PRUNE_MIN_PROFIT_FACTOR,
+                },
+                "risk": {
+                    "max_trades_per_symbol": MAX_TRADES,
+                    "max_open_total":        MAX_OPEN_TOTAL,
+                    "daily_loss_limit_pct":  DAILY_LOSS_LIMIT_PCT,
+                },
+                "updated_at": datetime.now(timezone.utc).isoformat(),
             })
+            self._update_status({"bot_version": BOT_VERSION,
+                                 "active_strategy": f"{Strategy.NAME} {Strategy.VERSION}"})
 
             log.info("Firebase connected — command listener active")
             return True
@@ -350,223 +303,117 @@ class BraveBot:
             traceback.print_exc()
             return False
 
-    def _seed_defaults(self) -> None:
-        """Create bot_config / brave_config on first run, and backfill new keys."""
-        brave_config = self.brave_config_ref.get()
-        if not brave_config:
-            self.brave_config_ref.set({
-                "active_strategy": "frost",
-                "execution_mode":  EXECUTION_MODE,
-                "strategy_config": {"frost": {"enabled": True, "max_trades": MAX_TRADES}},
-                "last_switched":   None,
-                # Seeded straight to frost, so the flow->frost migration has
-                # nothing to do here. Marked done so it never runs on this install.
-                self.MIGRATION_FLAG: True,
-            })
-            log.info("brave_config initialized in Firebase")
-        else:
-            backfill = {}
-            if "execution_mode" not in brave_config:
-                backfill["execution_mode"] = EXECUTION_MODE
-            if "strategy_config" not in brave_config:
-                backfill["strategy_config"] = {"frost": {"enabled": True, "max_trades": MAX_TRADES}}
-            if "active_strategy" not in brave_config:
-                backfill["active_strategy"] = "frost"
-            if backfill:
-                self.brave_config_ref.update(backfill)
-
-            self._migrate_flow_to_frost(brave_config)
-
-        if not self.config_ref.get():
-            self.config_ref.set(self._default_config())
-
-    def _migrate_flow_to_frost(self, brave_config: dict) -> None:
-        """
-        One-time move of strategy_config from flow to frost.
-
-        An existing install has `strategy_config/flow`, so `_strategy_enabled()`
-        would read a missing frost key, fall through to its permissive default,
-        and the app's Settings toggle would write to a strategy nothing runs.
-
-        Idempotent via an explicit marker written on completion, NOT by
-        inspecting the data. The previous guard treated "a frost key exists" as
-        proof this had run; a stale pre-QuantifyX `frost` entry (enabled: False)
-        already satisfied it on the first pass, so the migration silently
-        no-opped forever. Never infer "has this run" from the shape of data that
-        can exist for other reasons.
-        """
-        if brave_config.get(self.MIGRATION_FLAG) is True:
-            return
-
-        strategy_config = brave_config.get("strategy_config")
-        if not isinstance(strategy_config, dict) or "flow" not in strategy_config:
-            # Nothing to migrate on this install — record that so the check
-            # doesn't re-run, but touch no strategy data.
-            self._mark_migrated()
-            return
-
-        max_trades = self._resolve_migration_max_trades(strategy_config)
-        if max_trades is None:
-            # Unresolved conflict — abort without writing and without marking
-            # done, so it can run again once a decision is recorded.
-            return
-
-        # Rebuild rather than delete-then-add: any other strategy key present is
-        # preserved, and the whole swap lands in a single write so a failure
-        # mid-migration cannot leave neither strategy configured. Any pre-existing
-        # frost entry is overwritten outright — it predates the swap and its
-        # enabled/max_trades values are not the user's intent for this strategy.
-        migrated = {k: v for k, v in strategy_config.items() if k != "flow"}
-        migrated["frost"] = {"enabled": True, "max_trades": max_trades}
-
-        try:
-            self.brave_config_ref.update({
-                "strategy_config":   migrated,
-                "active_strategy":   "frost",
-                self.MIGRATION_FLAG: True,
-            })
-        except Exception as e:
-            log.error(f"Migration: could not rewrite strategy_config ({e}) — leaving flow in place")
-            return
-
-        log.info(f"Migrated strategy_config: flow -> frost (max_trades={max_trades})")
-
-    def _resolve_migration_max_trades(self, strategy_config: dict) -> int | None:
-        """
-        Decide the frost cap the migration writes. Returns None to abort.
-
-        max_trades is never auto-inherited when two strategies disagree: this
-        database carried flow.max_trades=1 (the live, deliberately-set strategy)
-        alongside a stale frost.max_trades=3 left over from before QuantifyX.
-        Picking either silently is a guess about the user's risk cap, so an
-        unresolved disagreement aborts loudly instead.
-        """
-        def _read(key: str) -> int | None:
-            cfg = strategy_config.get(key)
-            if not isinstance(cfg, dict) or cfg.get("max_trades") is None:
-                return None
-            try:
-                return int(cfg["max_trades"])
-            except (TypeError, ValueError):
-                log.warning(f"Migration: unreadable max_trades on {key} ({cfg['max_trades']!r})")
-                return None
-
-        flow_mt  = _read("flow")
-        frost_mt = _read("frost")
-
-        if self.MIGRATION_MAX_TRADES is not None:
-            log.info(
-                f"Migration: max_trades flow={flow_mt} frost={frost_mt} — "
-                f"using operator-resolved {self.MIGRATION_MAX_TRADES}"
-            )
-            return self.MIGRATION_MAX_TRADES
-
-        if flow_mt is not None and frost_mt is not None and flow_mt != frost_mt:
-            log.error(
-                f"Migration ABORTED: flow.max_trades={flow_mt} disagrees with "
-                f"frost.max_trades={frost_mt}. Set BraveBot.MIGRATION_MAX_TRADES "
-                f"to the intended cap — refusing to guess a risk limit."
-            )
-            return None
-
-        resolved = flow_mt if flow_mt is not None else (frost_mt if frost_mt is not None else MAX_TRADES)
-        log.info(f"Migration: max_trades flow={flow_mt} frost={frost_mt} — using {resolved}")
-        return resolved
-
-    def _mark_migrated(self) -> None:
-        try:
-            self.brave_config_ref.update({self.MIGRATION_FLAG: True})
-        except Exception as e:
-            log.warning(f"Migration: could not write {self.MIGRATION_FLAG} ({e})")
-
-    # ═══════════════════════════════════════════════════════════════
-    # FIREBASE LISTENERS
-    # ═══════════════════════════════════════════════════════════════
-
     def _handle_command(self, event) -> None:
+        """Start/Stop from the app — the only control it has."""
         try:
             command = event.data
             if not isinstance(command, dict):
                 return
-
             action = str(command.get("action", "")).lower()
             if action == "start":
                 self.is_running = True
                 self._update_status({"is_running": True, "paused_reason": None,
                                      "last_started": datetime.now().isoformat()})
-                log.info("Bot STARTED via command")
+                log.info("Bot STARTED via app")
             elif action == "stop":
                 self.is_running = False
                 self._update_status({"is_running": False,
                                      "last_stopped": datetime.now().isoformat()})
-                log.info("Bot STOPPED via command")
+                log.info("Bot STOPPED via app")
             elif action:
                 log.warning(f"Unknown command ignored: {action}")
-
         except Exception as e:
             log.error(f"Error handling command: {e}")
 
-    def _handle_config_change(self, event) -> None:
-        """Mirror app config changes into status so the dashboard updates instantly."""
+    # ═══════════════════════════════════════════════════════════════
+    # UNIVERSE — every forex pair the account can trade
+    # ═══════════════════════════════════════════════════════════════
+
+    def _refresh_universe(self, force: bool = False) -> None:
+        if not force and time_module.time() - self.last_universe_check < self.UNIVERSE_REFRESH:
+            return
+        self.last_universe_check = time_module.time()
+
         try:
-            config = event.data
-            if not isinstance(config, dict):
-                return
-
-            mode = str(config.get("execution_mode", self.execution_mode)).upper()
-            if mode in ("AUTO", "MANUAL") and mode != self.execution_mode:
-                self.execution_mode = mode
-                log.info(f"Execution mode changed → {mode}")
-
-            if self._strategy_enabled(config):
-                self._update_status({"active_strategy": "frost"})
-            else:
-                self._update_status({"active_strategy": "none"})
-                log.info("Frost disabled from app — no new signals will be taken")
-
+            universe = self._discover_symbols()
         except Exception as e:
-            log.error(f"Error handling config change: {e}")
+            log.error(f"Universe discovery failed: {e}")
+            return
+        if not universe:
+            log.error("No tradable forex symbols found on this account")
+            return
 
-    @staticmethod
-    def _strategy_enabled(brave_config: dict | None) -> bool:
-        """Frost is on unless the app explicitly disabled it."""
-        if not isinstance(brave_config, dict):
-            return True
-        strategy_config = brave_config.get("strategy_config")
-        if not isinstance(strategy_config, dict):
-            return True
-        frost_cfg = strategy_config.get("frost")
-        if not isinstance(frost_cfg, dict):
-            return True
-        return frost_cfg.get("enabled", True) is not False
+        if universe != self.universe:
+            log.info(f"Universe: {len(universe)} symbols — {', '.join(universe)}")
+        self.universe = universe
+        self.pairs.reload()
+        self.pairs.sync_universe(universe)
+        self.pairs.refresh()
+        self._publish_pair_performance()
+
+        unmapped = news_filter.unmapped_symbols(universe)
+        if unmapped:
+            log.warning(
+                f"News filter has no currency mapping for {', '.join(unmapped)} — "
+                "these symbols will NOT be paused around high-impact events"
+            )
+
+    def _discover_symbols(self) -> list[str]:
+        """
+        SYMBOLS=ALL → every symbol the broker prices as forex and allows full
+        trading on. Otherwise the configured list, minus anything not tradable.
+        Each symbol is registered with the news filter and fetcher by its real
+        base/profit currencies, so broker suffixes and crosses are covered.
+        """
+        forex_modes = {
+            getattr(mt5, "SYMBOL_CALC_MODE_FOREX", 0),
+            getattr(mt5, "SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE", 5),
+        }
+        if SYMBOLS == ["ALL"]:
+            candidates = [s for s in (mt5.symbols_get() or ())
+                          if s.trade_calc_mode in forex_modes]
+        else:
+            candidates = [mt5.symbol_info(name) for name in SYMBOLS]
+            missing = [n for n, s in zip(SYMBOLS, candidates) if s is None]
+            if missing:
+                log.warning(f"Configured symbols not on this account: {', '.join(missing)}")
+            candidates = [s for s in candidates if s is not None]
+
+        universe = []
+        for info in candidates:
+            if info.trade_mode != mt5.SYMBOL_TRADE_MODE_FULL:
+                continue
+            if not info.visible and not mt5.symbol_select(info.name, True):
+                continue  # Not in Market Watch and can't be added — no rates
+            base, quote = info.currency_base, info.currency_profit
+            news_filter.register_symbol(info.name, [base, quote])
+            news_fetcher.register_symbol(info.name, base, quote)
+            universe.append(info.name)
+        return sorted(universe)
 
     # ═══════════════════════════════════════════════════════════════
     # MARKET STATUS
     # ═══════════════════════════════════════════════════════════════
 
     def _refresh_market_status(self, force: bool = False) -> dict:
-        now   = datetime.now()
-        stale = (
-            self.last_market_check is None
-            or (now - self.last_market_check).total_seconds() >= self.MARKET_CACHE_SECONDS
-        )
+        now = datetime.now()
+        stale = (self.last_market_check is None
+                 or (now - self.last_market_check).total_seconds() >= self.MARKET_CACHE_SECONDS)
         if not (force or stale):
             return self.market_status_cache
 
         status = {}
-        for symbol in SYMBOLS:
+        for symbol in self.universe:
             try:
                 info = mt5.symbol_info(symbol)
                 if info is None:
                     status[symbol] = "UNAVAILABLE"
-                elif info.trade_mode == mt5.SYMBOL_TRADE_MODE_DISABLED:
-                    status[symbol] = "CLOSED"
                 elif info.trade_mode == mt5.SYMBOL_TRADE_MODE_FULL:
                     tick = mt5.symbol_info_tick(symbol)
                     fresh = tick and (datetime.now().timestamp() - tick.time) < 300
                     status[symbol] = "OPEN" if fresh else "CLOSED"
                 else:
-                    status[symbol] = "RESTRICTED"
+                    status[symbol] = "CLOSED"
             except Exception as e:
                 log.debug(f"[{symbol}] Market status check failed: {e}")
                 status[symbol] = "UNAVAILABLE"
@@ -578,126 +425,45 @@ class BraveBot:
             try:
                 self.market_status_ref.set({
                     "timestamp":    now.isoformat(),
-                    "status":       status,
-                    "overall_open": any(v == "OPEN" for v in status.values()),
-                    "all_closed":   all(v == "CLOSED" for v in status.values()),
+                    "status":       {_fb_key(k): v for k, v in status.items()},
+                    "open_count":   sum(v == "OPEN" for v in status.values()),
+                    "total":        len(status),
                 })
             except Exception as e:
                 log.debug(f"Failed to update market status: {e}")
-
         return status
 
     def _open_markets(self) -> list[str]:
         return [s for s, v in self._refresh_market_status().items() if v == "OPEN"]
 
     # ═══════════════════════════════════════════════════════════════
-    # PAIR SELECTION
-    # ═══════════════════════════════════════════════════════════════
-
-    def _select_pairs(self, max_pairs: int = 3) -> list[str]:
-        """
-        Score the active strategy's validated pairs on spread and volatility.
-
-        Scored over `Frost.PAIRS`, NOT `config.SYMBOLS`. Scoring the full symbol
-        list is a Flow-era behaviour: the `major_bonus` below favours EURUSD and
-        XAUUSD, so the top three came back as GBPUSD/EURUSD/USDJPY — two pairs
-        Frost was never validated on, while USDCAD and EURCHF, which it was,
-        never got analysed. A backtest's win rate says nothing about symbols the
-        backtest never saw.
-        """
-        log.info("Selecting trading pairs...")
-        scored = []
-
-        candidates = [s for s in Frost.PAIRS if s in SYMBOLS]
-        skipped    = [s for s in Frost.PAIRS if s not in SYMBOLS]
-        if skipped:
-            log.warning(
-                f"Frost pairs missing from config.SYMBOLS and therefore untradable: "
-                f"{', '.join(skipped)}"
-            )
-        if not candidates:
-            log.error("No Frost pair is present in config.SYMBOLS — nothing to trade")
-            return []
-
-        for symbol in candidates:
-            try:
-                info = mt5.symbol_info(symbol)
-                if info is None or info.trade_mode != mt5.SYMBOL_TRADE_MODE_FULL:
-                    continue
-
-                tick = mt5.symbol_info_tick(symbol)
-                if tick is None or tick.ask <= 0 or tick.bid <= 0:
-                    continue
-
-                point = info.point
-                if info.digits in (5, 3):
-                    point *= 10  # 5/3-digit brokers quote fractional pips
-                if point <= 0:
-                    continue
-
-                rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_H1, 0, 20)
-                if rates is None or len(rates) < 20:
-                    continue
-
-                spread           = (tick.ask - tick.bid) / point
-                avg_range        = float(np.mean([(r["high"] - r["low"]) / point for r in rates]))
-                spread_score     = max(0.0, 10.0 - spread)
-                volatility_score = min(avg_range / 10.0, 10.0)
-                major_bonus      = 3.0 if symbol in ("EURUSD", "GBPUSD", "XAUUSD") else 0.0
-
-                scored.append({"symbol": symbol, "score": spread_score + volatility_score + major_bonus})
-
-            except Exception as e:
-                log.debug(f"[{symbol}] Pair scoring failed: {e}")
-                continue
-
-        scored.sort(key=lambda x: x["score"], reverse=True)
-        selected = [p["symbol"] for p in scored[:max_pairs]]
-
-        if not selected:
-            log.warning("No pairs scored — falling back to EURUSD")
-            return ["EURUSD"]
-
-        log.info(f"Selected pairs: {', '.join(selected)}")
-        return selected
-
-    # ═══════════════════════════════════════════════════════════════
     # HEALTH CHECK
     # ═══════════════════════════════════════════════════════════════
 
     def _health_check(self) -> bool:
-        log.info("Running health check...")
-
         health: dict = {
-            # UTC ISO timestamp — app uses this to refuse stale mt5_connected
-            "timestamp":                       datetime.now(timezone.utc).isoformat(),
-            "mt5_connected":                   False,
-            "firebase_connected":              False,
-            "account_trade_allowed":           False,
-            # Local MT5 toolbar AutoTrading toggle — distinct from account.trade_allowed
-            "terminal_autotrading_enabled":    False,
-            "symbols_available":               {},
-            "market_status":                   {},
-            "active_strategy":                 "frost",
-            "execution_mode":                  self._get_execution_mode(),
-            "bot_version":                     BOT_VERSION,
-            "status":                          "UNKNOWN",
+            "timestamp":                    datetime.now(timezone.utc).isoformat(),
+            "mt5_connected":                False,
+            "firebase_connected":           False,
+            "account_trade_allowed":        False,
+            "terminal_autotrading_enabled": False,
+            "account_mode":                 "UNKNOWN",
+            "universe_size":                len(self.universe),
+            "active_pairs":                 sum(self.pairs.is_active(s) for s in self.universe),
+            "bot_version":                  BOT_VERSION,
+            "status":                       "UNKNOWN",
         }
 
         try:
             terminal = mt5.terminal_info()
+            if not terminal and self._reconnect_mt5():
+                terminal = mt5.terminal_info()
             if terminal:
                 health["mt5_connected"]                = True
                 health["mt5_connected_to_broker"]      = terminal.connected
                 health["terminal_autotrading_enabled"] = bool(terminal.trade_allowed)
-            elif not self._reconnect_mt5():
-                log.error("Health check: MT5 unreachable and reconnect failed")
             else:
-                health["mt5_connected"] = True
-                terminal = mt5.terminal_info()
-                if terminal:
-                    health["mt5_connected_to_broker"]      = terminal.connected
-                    health["terminal_autotrading_enabled"] = bool(terminal.trade_allowed)
+                log.error("Health check: MT5 unreachable and reconnect failed")
 
             if self.firebase_enabled:
                 try:
@@ -706,48 +472,31 @@ class BraveBot:
                 except Exception as e:
                     log.warning(f"Health check: Firebase unreachable — {e}")
 
-            health["market_status"] = self._refresh_market_status(force=True)
-            health["symbols_available"] = {
-                symbol: mt5.symbol_info_tick(symbol) is not None for symbol in SYMBOLS
-            }
-
             account = mt5.account_info()
             if account:
                 health["account_trade_allowed"] = account.trade_allowed
-                health["balance"]               = account.balance
-                health["equity"]                = account.equity
-
+                health["account_mode"] = (
+                    "DEMO" if account.trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0) else "LIVE"
+                )
+                health["balance"] = account.balance
+                health["equity"]  = account.equity
         except Exception as e:
             log.error(f"Health check error: {e}")
 
-        healthy = all((
-            health["mt5_connected"],
-            health["firebase_connected"],
-            health["account_trade_allowed"],
-            health["terminal_autotrading_enabled"],
-        ))
+        healthy = all((health["mt5_connected"], health["account_trade_allowed"],
+                       health["terminal_autotrading_enabled"],
+                       health["firebase_connected"] or not self.firebase_enabled))
         health["status"] = "HEALTHY" if healthy else "DEGRADED"
         log.info("Health check PASSED" if healthy else "Health check DEGRADED — review logs")
         if not health["terminal_autotrading_enabled"]:
-            log.warning(
-                "Health check: MT5 terminal AutoTrading is OFF "
-                "(toolbar toggle) — orders will be rejected"
-            )
+            log.warning("MT5 terminal AutoTrading is OFF (toolbar toggle) — orders will be rejected")
 
-        # Loud alert only on True → False edge (not every DEGRADED cycle)
         prev = self._last_health or {}
-        if (
-            prev.get("terminal_autotrading_enabled") is True
-            and health["terminal_autotrading_enabled"] is False
-        ):
-            log.error("MT5 AutoTrading disabled at terminal — pushing alert")
+        if prev.get("terminal_autotrading_enabled") is True and not health["terminal_autotrading_enabled"]:
             self._push_alert({
                 "alert_type": "AUTOTRADING_DISABLED",
                 "symbol":     "SYSTEM",
-                "error": (
-                    "MT5 AutoTrading disabled at terminal — "
-                    "no trades will execute until re-enabled."
-                ),
+                "error":      "MT5 AutoTrading disabled at terminal — no trades will execute until re-enabled.",
             })
 
         if self.firebase_enabled:
@@ -761,114 +510,64 @@ class BraveBot:
         return healthy
 
     # ═══════════════════════════════════════════════════════════════
-    # SIGNAL CHECKING
+    # EVALUATION CYCLE — once per closed M1 bar
     # ═══════════════════════════════════════════════════════════════
 
-    def _check_signals(self, config: dict) -> None:
-        log.info(f"Checking signals... ({datetime.now().strftime('%H:%M:%S')})")
-
-        if not self._strategy_enabled(self._get_brave_config()):
-            log.info("Frost disabled in app settings — skipping")
-            self._update_status({"is_running": True, "trading_active": False})
-            return
-
+    def _run_cycle(self) -> None:
         if self._daily_loss_limit_hit():
             return
 
-        if (
-            self.last_pair_refresh is None
-            or (datetime.now() - self.last_pair_refresh).total_seconds() >= self.PAIR_REFRESH_INTERVAL
-        ):
-            self.active_pairs      = self._select_pairs(max_pairs=3)
-            self.last_pair_refresh = datetime.now()
-
         open_markets = self._open_markets()
         if not open_markets:
-            log.info("All markets closed — skipping")
             self._update_status({"is_running": True, "trading_active": False})
             return
 
-        pairs_to_analyze = [p for p in self.active_pairs if p in open_markets]
-        if not pairs_to_analyze:
-            log.info(f"Selected pairs {self.active_pairs} not open right now")
-            self._update_status({"is_running": True, "trading_active": False})
-            return
-
-        mode = self._get_execution_mode()
-        log.info(f"Analyzing: {', '.join(pairs_to_analyze)} | Strategy: Frost | Mode: {mode}")
-
+        config = {
+            "lot_size":       LOT_SIZE,
+            "max_trades":     MAX_TRADES,
+            "max_open_total": MAX_OPEN_TOTAL,
+        }
         firebase_refs = {
-            "alerts_ref":          getattr(self, "alerts_ref", None),
-            "pending_signals_ref": getattr(self, "pending_signals_ref", None),
-            "news_analysis_ref":   getattr(self, "news_analysis_ref", None),
+            "alerts_ref":        self.alerts_ref,
+            "news_analysis_ref": self.news_analysis_ref,
         } if self.firebase_enabled else {}
 
-        for symbol in pairs_to_analyze:
+        self.pairs.reload()
+        started = time_module.time()
+        signals = executed = news_paused = 0
+
+        for symbol in open_markets:
             try:
                 if not self.news_filter.is_safe_to_trade(symbol):
-                    log.info(f"[{symbol}] Skipped — high-impact news window")
-                    # Same schema as Frost outside_session rows — gate before DETECT
-                    log_detect_attempt({
-                        "symbol":            symbol,
-                        "h1_trend":          "",
-                        "aoi_distance_pips": "",
-                        "sweep_reclaim":     "",
-                        "outcome":           "no-signal",
-                        "reason":            "news_filter_pause",
-                    })
+                    news_paused += 1
+                    log_evaluation(symbol, {"stage": "news_pause"}, self.pairs.status(symbol))
                     continue
-
-                # Same count RISK_CHECK uses — cheap, so skip DETECT/ANALYSE
-                # rather than burning DeepSeek on a pair that cannot take another trade.
-                max_trades = int(config.get("max_trades", MAX_TRADES) or MAX_TRADES)
-                open_count = self._count_positions(symbol)
-                if open_count >= max_trades:
-                    log.info(
-                        f"[{symbol}] Skipped — max trades reached "
-                        f"({open_count}/{max_trades})"
-                    )
-                    log_detect_attempt({
-                        "symbol":            symbol,
-                        "h1_trend":          "",
-                        "aoi_distance_pips": "",
-                        "sweep_reclaim":     "",
-                        "outcome":           "no-signal",
-                        "reason":            "max_trades_reached",
-                    })
-                    continue
-
-                result = run_brave_graph(symbol, config, firebase_refs, execution_mode=mode)
-
-                if result.get("hitl_required"):
-                    log.info(f"[{symbol}] Awaiting confirmation in app")
-                elif result.get("executed"):
-                    log.info(f"[{symbol}] Trade executed")
-                elif result.get("abort"):
-                    log.info(f"[{symbol}] Aborted: {result.get('abort_reason')}")
-                elif not result.get("risk_ok"):
-                    log.info(f"[{symbol}] Blocked: {result.get('risk_reason')}")
-
+                result = run_brave_graph(symbol, config, firebase_refs,
+                                         pair_status=self.pairs.status(symbol))
+                if result.get("signal"):
+                    signals += 1
+                if result.get("executed"):
+                    executed += 1
             except Exception as e:
-                log.error(f"[{symbol}] Error during analysis: {e}")
+                log.error(f"[{symbol}] Error during evaluation: {e}")
                 traceback.print_exc()
-                # Guarantees a CSV row even if the graph never reached Frost.analyze()
-                log_detect_attempt({
-                    "symbol":            symbol,
-                    "h1_trend":          "",
-                    "aoi_distance_pips": "",
-                    "sweep_reclaim":     "",
-                    "outcome":           "no-signal",
-                    "reason":            f"analysis_error: {e}",
-                })
+
+        elapsed = time_module.time() - started
+        log.info(
+            f"Cycle: {len(open_markets)} pairs in {elapsed:.1f}s — {signals} signal(s), "
+            f"{executed} executed, {news_paused} paused for news"
+        )
+        if elapsed > self.BAR_SECONDS * 0.5:
+            log.warning("Cycle took over half a bar — entries are executing late; "
+                        "consider restricting SYMBOLS")
 
         account = mt5.account_info()
         self._update_status({
             "is_running":       True,
             "trading_active":   True,
-            "active_strategy":  "frost",
-            "execution_mode":   mode,
-            "open_markets":     open_markets,
-            "markets_analyzed": pairs_to_analyze,
+            "open_markets":     len(open_markets),
+            "last_cycle_at":    datetime.now(timezone.utc).isoformat(),
+            "last_cycle_secs":  round(elapsed, 2),
             "balance":          account.balance if account else None,
             "equity":           account.equity  if account else None,
             "profit":           account.profit  if account else None,
@@ -889,154 +588,104 @@ class BraveBot:
         session_pnl, _ = session_metrics(account)
         log.warning(f"{reason} — bot paused for today")
         self.is_running = False
-        self._update_status({
-            "is_running":     False,
-            "trading_active": False,
-            "paused_reason":  "DAILY_LOSS_LIMIT",
-            "pnl_at_pause":   session_pnl,
-        })
+        self._update_status({"is_running": False, "trading_active": False,
+                             "paused_reason": "DAILY_LOSS_LIMIT", "pnl_at_pause": session_pnl})
+        self._push_alert({"alert_type": "DAILY_LOSS_LIMIT", "symbol": "SYSTEM", "error": reason})
         return True
 
     # ═══════════════════════════════════════════════════════════════
-    # MANUAL MODE — consume signals confirmed in the app
+    # CLOSED TRADES → PAIR PERFORMANCE
     # ═══════════════════════════════════════════════════════════════
 
-    def _process_pending_signals(self) -> None:
-        """
-        Execute signals the user confirmed in the app, and expire stale ones.
+    def _reconcile_closed_trades(self) -> None:
+        now_ts = time_module.time()
+        if now_ts - self._last_reconcile_at < self.RECONCILE_INTERVAL:
+            return
+        self._last_reconcile_at = now_ts
+        try:
+            if self._backfill_closed_fills():
+                self.pairs.reload()
+                for symbol, reason in self.pairs.refresh():
+                    self._push_alert({"alert_type": "PAIR_DISABLED", "symbol": symbol, "error": reason})
+                self._publish_pair_performance()
+        except Exception as e:
+            log.debug(f"Reconcile failed: {e}")
 
-        The app writes status CONFIRMED/REJECTED onto users/<id>/pending_signals;
-        nothing else acts on those, so this is what makes MANUAL mode work.
-        """
+    def _backfill_closed_fills(self) -> int:
+        """Patch exits of closed trades from MT5 history. Returns how many closed."""
+        fills = list_open_fills()
+        if not fills:
+            return 0
+
+        still_open = {int(p.ticket) for p in (mt5.positions_get() or ()) if getattr(p, "ticket", None)}
+        pending = [f for f in fills if f["ticket"].isdigit() and int(f["ticket"]) not in still_open]
+        if not pending:
+            return 0
+
+        deals = mt5.history_deals_get(datetime.now() - timedelta(days=14),
+                                      datetime.now() + timedelta(hours=1)) or ()
+
+        entry_out    = getattr(mt5, "DEAL_ENTRY_OUT", 1)
+        entry_out_by = getattr(mt5, "DEAL_ENTRY_OUT_BY", 3)
+        reason_sl    = getattr(mt5, "DEAL_REASON_SL", 4)
+        reason_tp    = getattr(mt5, "DEAL_REASON_TP", 5)
+        reason_so    = getattr(mt5, "DEAL_REASON_SO", 6)
+
+        out_by_ticket: dict[int, list] = {}
+        for deal in deals:
+            if int(getattr(deal, "entry", -1)) not in (entry_out, entry_out_by):
+                continue
+            pos_id   = int(getattr(deal, "position_id", 0) or 0)
+            order_id = int(getattr(deal, "order", 0) or 0)
+            if pos_id:
+                out_by_ticket.setdefault(pos_id, []).append(deal)
+            if order_id and order_id != pos_id:
+                out_by_ticket.setdefault(order_id, []).append(deal)
+
+        closed = 0
+        for fill in pending:
+            ticket = int(fill["ticket"])
+            outs = sorted(out_by_ticket.get(ticket) or [], key=lambda d: int(getattr(d, "time", 0) or 0))
+            if not outs:
+                continue
+            last = outs[-1]
+            exit_price  = float(getattr(last, "price", 0) or 0)
+            reason_code = int(getattr(last, "reason", 0) or 0)
+            exit_reason = ({reason_sl: "SL", reason_tp: "TP", reason_so: "STOP_OUT"}.get(reason_code)
+                           or _exit_reason_from_levels(exit_price, fill["sl"], fill["tp"]))
+            pnl = sum(float(getattr(d, "profit", 0) or 0) + float(getattr(d, "swap", 0) or 0)
+                      + float(getattr(d, "commission", 0) or 0) for d in outs)
+            exit_time = datetime.fromtimestamp(int(getattr(last, "time", 0) or 0), tz=timezone.utc).isoformat()
+
+            row = update_trade_outcome(ticket, exit_price=f"{exit_price:.5f}", exit_reason=exit_reason,
+                                       pnl=f"{pnl:.2f}", exit_time=exit_time)
+            if row is None:
+                continue
+            closed += 1
+            log.info(f"[reconcile] {row.get('symbol')} ticket {ticket} closed — {exit_reason} "
+                     f"@ {exit_price:.5f}  pnl={pnl:.2f}  R={row.get('r_multiple') or '?'}")
+            self._push_alert({
+                "alert_type":  "TRADE_CLOSED",
+                "symbol":      row.get("symbol", ""),
+                "direction":   row.get("direction", ""),
+                "ticket":      ticket,
+                "exit_reason": exit_reason,
+                "exit_price":  exit_price,
+                "pnl":         round(pnl, 2),
+                "r_multiple":  row.get("r_multiple", ""),
+            })
+        return closed
+
+    def _publish_pair_performance(self) -> None:
         if not self.firebase_enabled:
             return
-
         try:
-            pending = self.pending_signals_ref.get()
-        except Exception as e:
-            log.debug(f"Could not read pending signals: {e}")
-            return
-
-        if not isinstance(pending, dict):
-            return
-
-        now = datetime.now(timezone.utc).timestamp()
-
-        for key, signal in pending.items():
-            if not isinstance(signal, dict):
-                continue
-
-            status = str(signal.get("status", "")).upper()
-
-            if status == "PENDING":
-                expires_at = signal.get("expires_at")
-                try:
-                    expired = expires_at is not None and float(expires_at) < now
-                except (TypeError, ValueError):
-                    expired = True  # Unreadable timestamp — don't leave it hanging
-                if expired:
-                    log.info(f"[{signal.get('symbol', '?')}] Signal expired — no response in "
-                             f"{SIGNAL_EXPIRY_SECONDS}s")
-                    self._set_signal_status(key, "EXPIRED")
-                    if signal.get("symbol"):
-                        mark_hitl_outcome(signal["symbol"], "EXPIRED")
-                continue
-
-            if status != "CONFIRMED":
-                continue
-
-            symbol = signal.get("symbol")
-            if not symbol:
-                self._set_signal_status(key, "FAILED", error="Signal has no symbol")
-                continue
-
-            # A confirmation that arrived after expiry is stale — the entry
-            # price it was judged on is minutes old.
-            try:
-                if signal.get("expires_at") is not None and float(signal["expires_at"]) < now:
-                    log.warning(f"[{symbol}] Confirmation arrived after expiry — not executing")
-                    self._set_signal_status(key, "EXPIRED")
-                    continue
-            except (TypeError, ValueError):
-                pass
-
-            # Claim the signal before sending the order. If this write fails we
-            # skip it: executing without being able to record the outcome would
-            # re-execute the same signal on the next cycle.
-            if not self._claim_signal(key):
-                log.warning(f"[{symbol}] Could not claim signal — skipping this cycle")
-                continue
-
-            log.info(f"[{symbol}] User confirmed signal — executing")
-            result = place_order(symbol, signal, self._get_config(),
-                                 comment=f"Brave Manual {signal.get('direction', '')}")
-
-            if result["ok"]:
-                self._set_signal_status(key, "EXECUTED", ticket=result["ticket"],
-                                        filled_price=result["price"], lot=result["lot"])
-                # Graph already wrote a HITL row with blank ticket — attach the
-                # fill. SL/TP identify which queued signal this was, so a second
-                # pending signal on the same symbol cannot steal the ticket.
-                attach_ticket(
-                    symbol, result["ticket"], outcome="EXECUTED",
-                    sl=signal.get("suggested_sl"), tp=signal.get("suggested_tp"),
-                )
-                self._push_alert({
-                    **signal,
-                    "alert_type":   "TRADE_EXECUTED",
-                    "ticket":       result["ticket"],
-                    "filled_price": result["price"],
-                    "lot":          result["lot"],
-                    "strategy":     signal.get("strategy_name", "Frost"),
-                })
-            else:
-                self._set_signal_status(key, "FAILED", error=result["error"])
-                mark_hitl_outcome(symbol, "EXECUTION_FAILED")
-                self._push_alert({
-                    **signal,
-                    "alert_type": "EXECUTION_FAILED",
-                    "error":      result["error"],
-                })
-
-    def _claim_signal(self, key: str) -> bool:
-        """Mark a signal EXECUTING so a second cycle can't pick it up. False if the write failed."""
-        try:
-            claim_id = uuid.uuid4().hex
-            now = datetime.now(timezone.utc)
-
-            def claim(current):
-                if not isinstance(current, dict) or str(current.get("status", "")).upper() != "CONFIRMED":
-                    return current
-                try:
-                    if float(current.get("expires_at")) < now.timestamp():
-                        return current
-                except (TypeError, ValueError):
-                    return current
-                return {**current, "status": "EXECUTING", "claimed_at": now.isoformat(), "claim_id": claim_id}
-
-            claimed = self.pending_signals_ref.child(key).transaction(claim)
-            return isinstance(claimed, dict) and claimed.get("claim_id") == claim_id
-        except Exception as e:
-            log.error(f"Could not claim signal {key}: {e}")
-            return False
-
-    def _set_signal_status(self, key: str, status: str, **extra) -> None:
-        try:
-            self.pending_signals_ref.child(key).update({
-                "status":       status,
-                "resolved_at":  datetime.now(timezone.utc).isoformat(),
-                **extra,
+            self.pair_perf_ref.set({
+                "pairs":      self.pairs.snapshot(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
             })
         except Exception as e:
-            log.error(f"Could not update signal {key} to {status}: {e}")
-
-    def _push_alert(self, payload: dict) -> None:
-        if not self.firebase_enabled:
-            return
-        try:
-            self.alerts_ref.push({**payload, "sent_at": datetime.now(timezone.utc).isoformat()})
-        except Exception as e:
-            log.debug(f"Alert push failed: {e}")
+            log.debug(f"Failed to publish pair performance: {e}")
 
     # ═══════════════════════════════════════════════════════════════
     # UTILITIES
@@ -1062,95 +711,13 @@ class BraveBot:
         except Exception as e:
             log.debug(f"Fast status update failed: {e}")
 
-    def _reconcile_closed_trades(self) -> None:
-        """Patch trade_log.csv exit columns from MT5 history when a logged ticket closes."""
-        now_ts = time_module.time()
-        if now_ts - self._last_reconcile_at < self.RECONCILE_INTERVAL:
+    def _push_alert(self, payload: dict) -> None:
+        if not self.firebase_enabled:
             return
-        self._last_reconcile_at = now_ts
         try:
-            self._backfill_closed_fills()
+            self.alerts_ref.push({**payload, "sent_at": datetime.now(timezone.utc).isoformat()})
         except Exception as e:
-            log.debug(f"Reconcile failed: {e}")
-
-    def _backfill_closed_fills(self) -> None:
-        fills = list_open_fills()
-        if not fills:
-            return
-
-        still_open = {
-            int(p.ticket)
-            for p in (mt5.positions_get() or ())
-            if getattr(p, "ticket", None)
-        }
-
-        pending = []
-        for fill in fills:
-            try:
-                ticket = int(fill["ticket"])
-            except (TypeError, ValueError):
-                continue
-            if ticket not in still_open:
-                pending.append(fill)
-        if not pending:
-            return
-
-        deals = mt5.history_deals_get(
-            datetime.now() - timedelta(days=14),
-            datetime.now() + timedelta(hours=1),
-        ) or ()
-
-        entry_out    = getattr(mt5, "DEAL_ENTRY_OUT", 1)
-        entry_out_by = getattr(mt5, "DEAL_ENTRY_OUT_BY", 3)
-        reason_sl    = getattr(mt5, "DEAL_REASON_SL", 4)
-        reason_tp    = getattr(mt5, "DEAL_REASON_TP", 5)
-        reason_so    = getattr(mt5, "DEAL_REASON_SO", 6)
-
-        out_by_ticket: dict[int, list] = {}
-        for deal in deals:
-            entry = int(getattr(deal, "entry", -1))
-            if entry not in (entry_out, entry_out_by):
-                continue
-            pos_id   = int(getattr(deal, "position_id", 0) or 0)
-            order_id = int(getattr(deal, "order", 0) or 0)
-            if pos_id:
-                out_by_ticket.setdefault(pos_id, []).append(deal)
-            if order_id and order_id != pos_id:
-                out_by_ticket.setdefault(order_id, []).append(deal)
-
-        for fill in pending:
-            ticket = int(fill["ticket"])
-            outs = out_by_ticket.get(ticket) or []
-            if not outs:
-                continue
-            outs = sorted(outs, key=lambda d: int(getattr(d, "time", 0) or 0))
-            last = outs[-1]
-            exit_price = getattr(last, "price", 0) or 0
-            reason_code = int(getattr(last, "reason", 0) or 0)
-            if reason_code == reason_sl:
-                exit_reason = "SL"
-            elif reason_code == reason_tp:
-                exit_reason = "TP"
-            elif reason_code == reason_so:
-                exit_reason = "STOP_OUT"
-            else:
-                exit_reason = _exit_reason_from_levels(exit_price, fill["sl"], fill["tp"])
-            pnl = sum(
-                float(getattr(d, "profit", 0) or 0)
-                + float(getattr(d, "swap", 0) or 0)
-                + float(getattr(d, "commission", 0) or 0)
-                for d in outs
-            )
-            if update_trade_outcome(
-                ticket,
-                exit_price=f"{float(exit_price):.5f}",
-                exit_reason=exit_reason,
-                pnl=f"{pnl:.2f}",
-            ):
-                log.info(
-                    f"[reconcile] ticket {ticket} closed — "
-                    f"{exit_reason} @ {float(exit_price):.5f}  pnl={pnl:.2f}"
-                )
+            log.debug(f"Alert push failed: {e}")
 
     def _count_positions(self, symbol: str | None = None) -> int:
         """Open positions AND pending orders — pending ones still consume risk."""
@@ -1162,56 +729,12 @@ class BraveBot:
             log.debug(f"Position count failed: {e}")
             return 0
 
-    def _get_brave_config(self) -> dict:
-        if not self.firebase_enabled:
-            return {}
-        try:
-            config = self.brave_config_ref.get()
-            return config if isinstance(config, dict) else {}
-        except Exception as e:
-            log.debug(f"Could not read brave_config: {e}")
-            return {}
-
-    @staticmethod
-    def _default_config() -> dict:
-        """Trading config defaults — the shape seeded into and merged over Firebase."""
-        return {
-            "symbols":    SYMBOLS,
-            "lot_size":   LOT_SIZE,
-            "max_trades": MAX_TRADES,
-        }
-
-    def _get_config(self) -> dict:
-        """Trading config from Firebase, falling back to config.py defaults."""
-        defaults = self._default_config()
-        if not self.firebase_enabled:
-            return defaults
-        try:
-            config = self.config_ref.get()
-            if isinstance(config, dict) and config:
-                return {**defaults, **config}
-        except Exception as e:
-            log.debug(f"Could not read bot_config: {e}")
-        return defaults
-
-    def _get_execution_mode(self) -> str:
-        """
-        Execution mode from Firebase so the app can switch AUTO/MANUAL without
-        a restart. Falls back to the last known mode when Firebase is down.
-        """
-        brave_config = self._get_brave_config()
-        mode = str(brave_config.get("execution_mode", self.execution_mode)).upper()
-        if mode in ("AUTO", "MANUAL"):
-            self.execution_mode = mode
-        return self.execution_mode
-
     def _update_status(self, data: dict) -> None:
         if not self.firebase_enabled:
             return
         try:
             self.status_ref.update({**data, "last_updated": datetime.now().isoformat()})
         except Exception as e:
-            # Firebase SSE reconnects are noisy — debug level on purpose
             log.debug(f"Status update failed (will retry): {e}")
 
     # ═══════════════════════════════════════════════════════════════
@@ -1222,80 +745,69 @@ class BraveBot:
         """
         The run/pause state the app last set, or True in LOCAL MODE.
 
-        Without Firebase there is no app to take the decision, so the bot runs —
-        otherwise a headless run would idle forever with nothing able to start it.
-        A DAILY_LOSS_LIMIT pause is not resumed: it is scoped to the day it was
-        set, and the limiter re-applies it on the next cycle if it still holds.
+        A Stop from the app must survive a restart, or the operator sees
+        "stopped" and gets a bot that trades. A DAILY_LOSS_LIMIT pause is
+        scoped to its day; the limiter re-applies it if it still holds.
         """
         if not self.firebase_enabled:
             return True
-
         status = self._stored_status
         if not isinstance(status, dict) or "is_running" not in status:
-            return True  # Never started from the app — nothing to resume
-
-        if str(status.get("paused_reason") or "") == "DAILY_LOSS_LIMIT":
-            log.info("Previous pause was DAILY_LOSS_LIMIT — not resumed; limiter re-checks each cycle")
             return True
-
+        if str(status.get("paused_reason") or "") == "DAILY_LOSS_LIMIT":
+            return True
         resumed = bool(status.get("is_running"))
-        log.info(
-            f"Resuming app run state: {'RUNNING' if resumed else 'PAUSED'}"
-            + ("" if resumed else " — send Start from the app to trade")
-        )
+        log.info(f"Resuming app run state: {'RUNNING' if resumed else 'PAUSED — press Start in the app'}")
         return resumed
+
+    def _next_bar_at(self, now_ts: float) -> float:
+        return (now_ts // self.BAR_SECONDS + 1) * self.BAR_SECONDS + self.BAR_CLOSE_DELAY
 
     def run(self) -> None:
         log.info("=" * 60)
-        log.info(BOT_VERSION)
-        log.info(f"Check interval:  {self.CHECK_INTERVAL}s")
-        log.info(f"Health interval: {self.HEALTH_CHECK_INTERVAL}s")
-        log.info(f"Execution mode:  {self._get_execution_mode()}")
-        log.info("News filter:     ENABLED (±30 min around high-impact events)")
+        log.info(f"{BOT_VERSION} | {Strategy.NAME} {Strategy.VERSION} | M15+M5 analysis, M1 execution")
+        log.info(f"Universe: {len(self.universe)} pairs | "
+                 f"active: {sum(self.pairs.is_active(s) for s in self.universe)}")
+        log.info(f"Pruning: after {PRUNE_MIN_TRADES} trades if expectancy < {PRUNE_MIN_EXPECTANCY_R}R "
+                 f"or PF < {PRUNE_MIN_PROFIT_FACTOR}")
+        log.info(f"Risk: {MAX_TRADES}/symbol, {MAX_OPEN_TOTAL} total, daily loss {DAILY_LOSS_LIMIT_PCT:.0%}")
         log.info("=" * 60)
 
-        # Resume the state the app left the bot in. Starting unconditionally
-        # meant a Stop from the app was undone by the next process restart —
-        # the operator sees "stopped" and gets a bot that trades anyway.
         self.is_running = self._resume_run_state()
         self._update_status({"is_running": self.is_running, "bot_version": BOT_VERSION})
         self._health_check()
 
-        self.active_pairs      = self._select_pairs(max_pairs=3)
-        self.last_pair_refresh = datetime.now()
-
-        last_signal_check = 0.0
+        next_bar = self._next_bar_at(time_module.time())
+        paused_logged = False
 
         try:
             while True:
                 now_ts = time_module.time()
 
                 if not self.is_running:
-                    if now_ts - last_signal_check >= self.CHECK_INTERVAL:
-                        log.info("Bot paused — waiting for start command...")
-                        last_signal_check = now_ts
+                    if not paused_logged:
+                        log.info("Bot paused — waiting for Start from the app...")
+                        paused_logged = True
+                    next_bar = self._next_bar_at(now_ts)
                     time_module.sleep(1)
                     continue
+                paused_logged = False
 
                 self._update_fast_status()
                 self._reconcile_closed_trades()
 
-                if now_ts - last_signal_check >= self.CHECK_INTERVAL:
+                if now_ts >= next_bar:
                     try:
                         if (datetime.now() - self.last_health_check).total_seconds() >= self.HEALTH_CHECK_INTERVAL:
                             self._health_check()
-
-                        # Act on app confirmations before looking for new signals
-                        self._process_pending_signals()
-                        self._check_signals(self._get_config())
-
+                        self._refresh_universe()
+                        self._run_cycle()
                     except Exception as e:
-                        # One bad cycle must not stop the bot
                         log.error(f"Cycle error: {e}")
                         traceback.print_exc()
-
-                    log.info(f"Sleeping {self.CHECK_INTERVAL}s (fast syncing in background)...\n")
-                    last_signal_check = time_module.time()
+                    # Schedule from *now*: if a cycle overran, skip the bars it
+                    # missed rather than firing a burst of stale evaluations
+                    next_bar = self._next_bar_at(time_module.time())
 
                 time_module.sleep(1)
 
@@ -1314,7 +826,57 @@ class BraveBot:
             log.info("Bot shut down cleanly")
 
 
+# ── CLI ───────────────────────────────────────────────────────────────
+def _cli(argv: list[str]) -> bool:
+    """Handle maintenance flags that don't need the bot running. True if handled."""
+    if "--logout" in argv:
+        print("Saved broker session cleared — you will be prompted next run."
+              if mt5_credentials.clear_session() else "No saved broker session.")
+        return True
+
+    if "--pairs" in argv:
+        print(PairBook().summary_table())
+        return True
+
+    for flag in ("--enable", "--disable"):
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 >= len(argv):
+                print(f"Usage: python src/bot.py {flag} SYMBOL")
+                return True
+            book, symbol = PairBook(), argv[i + 1]
+            match = next((s for s in book.state if s.upper() == symbol.upper()), None)
+            if match is None:
+                print(f"{symbol} is not in the pair book. Known: {', '.join(sorted(book.state))}")
+                return True
+            if flag == "--enable":
+                book.enable(match)
+                print(f"{match} enabled — its performance window starts now.")
+            else:
+                book.disable(match, "disabled manually")
+                print(f"{match} disabled.")
+            print("Takes effect at the bot's next cycle if it is running.")
+            return True
+
+    if "--cleanup-firebase" in argv:
+        if not os.path.exists(FIREBASE_CREDENTIALS):
+            print(f"Firebase credentials not found: {FIREBASE_CREDENTIALS}")
+            return True
+        if not firebase_admin._apps:
+            firebase_admin.initialize_app(credentials.Certificate(FIREBASE_CREDENTIALS),
+                                          {"databaseURL": FIREBASE_DATABASE_URL})
+        for node in OBSOLETE_FIREBASE_NODES:
+            db.reference(f"users/{USER_ID}/{node}").delete()
+            print(f"Deleted users/<uid>/{node}")
+        return True
+
+    return False
+
+
 if __name__ == "__main__":
+    if _cli(sys.argv[1:]):
+        sys.exit(0)
+
     try:
         BraveBot().run()
     except ConfigError as e:
