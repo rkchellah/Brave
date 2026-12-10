@@ -8,18 +8,28 @@ trade_executor.py.
 
 The bot trades every forex pair the account offers (SYMBOLS=ALL), evaluates
 each one on every closed M1 bar, and lets pair_stats.py disable pairs whose
-results don't hold up. The phone app only monitors — and can Stop/Start.
+results don't hold up. The phone app only monitors; its one control is an
+emergency STOP (control.py).
+
+DEMO accounts only: the bot refuses to start, to evaluate and to send an
+order on any other account type (safety.py).
 
 Main loop:
     every second   fast status (balance/equity/positions) for the app
     every 15 s     back-fill exits of closed trades → R multiple → pair stats
                    → disable failing pairs → publish pair_performance
     each new M1    (2 s after the bar closes) run the graph on every open pair
+                   — skipped while HALTED or past the daily loss limit
     every 10 min   health check
     every hour     re-discover the universe (new symbols, trade-mode changes)
 
+A halt stops new trades only. Status, health and exit reconciliation keep
+running so open positions are still tracked to their close.
+
 CLI:
     python src/bot.py                    run
+    python src/bot.py --halt             emergency stop from the terminal
+    python src/bot.py --resume           clear a halt (the app cannot resume)
     python src/bot.py --pairs            per-pair performance table
     python src/bot.py --enable EURJPY    put a disabled pair back in play
     python src/bot.py --disable EURJPY   take a pair out by hand
@@ -60,6 +70,7 @@ from config import (  # noqa: E402
     ConfigError,
     validate_config,
 )
+import control  # noqa: E402
 import credentials as mt5_credentials  # noqa: E402
 import news_fetcher  # noqa: E402
 import news_filter  # noqa: E402
@@ -67,6 +78,7 @@ from graph import run_brave_graph  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook, _fb_key  # noqa: E402
 from risk import daily_loss_limit_hit, session_metrics  # noqa: E402
+from safety import LiveAccountError, account_mode, require_demo  # noqa: E402
 from strategy import Strategy  # noqa: E402
 from trade_logger import list_open_fills, log_evaluation, update_trade_outcome  # noqa: E402
 
@@ -111,12 +123,17 @@ class BraveBot:
     MARKET_CACHE_SECONDS   = 60
     MT5_RETRY_ATTEMPTS     = 3
     RECONCILE_INTERVAL     = 15
+    CONTROL_RELOAD         = 5      # seconds between re-reads of control.json (CLI --halt/--resume)
 
     def __init__(self):
         # firebase_enabled MUST be set first — the Firebase listener thread
         # can fire before __init__ completes and call _update_status.
         self.firebase_enabled     = False
-        self.is_running           = False
+        # Halt state lives in logs/control.json, not in Firebase: the bot's own
+        # shutdown write must never be mistaken for the operator's intent.
+        self.halted               = control.is_halted()
+        self._control_checked_at  = time_module.time()
+        self._loss_limit_alerted  = None   # date the DAILY_LOSS_LIMIT alert was last sent
         self.last_health_check    = datetime.now()
         self.last_market_check    = None
         self.last_universe_check  = 0.0
@@ -125,7 +142,6 @@ class BraveBot:
         self._mt5_credentials     = None
         self._last_health         = None
         self._last_reconcile_at   = 0.0
-        self._stored_status       = None
 
         self.news_filter = NewsFilter()
         self.pairs       = PairBook()
@@ -217,16 +233,21 @@ class BraveBot:
                     if info is None:
                         log.error(f"MT5 connected but account info unavailable (attempt {attempt})")
                     else:
-                        demo = info.trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)
                         log.info(
                             f"MT5 connected — Account: {info.login} "
-                            f"({'DEMO' if demo else 'LIVE'}) | Balance: ${info.balance:.2f}"
+                            f"({account_mode(info)}) | Balance: ${info.balance:.2f}"
                         )
-                        if not demo:
-                            log.warning("LIVE account — every signal places a real order")
+                        try:
+                            require_demo(info)
+                        except LiveAccountError:
+                            # Not a retryable failure: disconnect and stop for good
+                            mt5.shutdown()
+                            raise
                         if not info.trade_allowed:
                             log.warning("Account reports trading NOT allowed — orders will be rejected")
                         return True
+            except LiveAccountError:
+                raise
             except Exception as e:
                 log.error(f"MT5 connection error (attempt {attempt}): {e}")
 
@@ -272,10 +293,10 @@ class BraveBot:
             self.pair_perf_ref     = db.reference(f"{base}/pair_performance")
             self.strategy_ref      = db.reference(f"{base}/strategy")
 
-            # Snapshot the run state the app left behind BEFORE anything writes
-            # to bot_status — run() resumes from it. Also the connection test.
-            self._stored_status = self.status_ref.get()
+            self.status_ref.get()   # connection test — fails fast on a bad URL/key
 
+            # The listener replays the current `commands` value on attach;
+            # control.handle_app_command ignores STOPs older than the last resume.
             self.command_ref.listen(self._handle_command)
 
             self.strategy_ref.set({
@@ -304,26 +325,40 @@ class BraveBot:
             return False
 
     def _handle_command(self, event) -> None:
-        """Start/Stop from the app — the only control it has."""
+        """Emergency STOP from the app — the only control it has. There is no START."""
         try:
-            command = event.data
-            if not isinstance(command, dict):
-                return
-            action = str(command.get("action", "")).lower()
-            if action == "start":
-                self.is_running = True
-                self._update_status({"is_running": True, "paused_reason": None,
-                                     "last_started": datetime.now().isoformat()})
-                log.info("Bot STARTED via app")
-            elif action == "stop":
-                self.is_running = False
-                self._update_status({"is_running": False,
-                                     "last_stopped": datetime.now().isoformat()})
-                log.info("Bot STOPPED via app")
-            elif action:
-                log.warning(f"Unknown command ignored: {action}")
+            outcome = control.handle_app_command(event.data)
+            if outcome == "halted":
+                log.warning("EMERGENCY STOP from app — no new trades. "
+                            "Resume on this machine with: python src/bot.py --resume")
+                self._apply_control_state(force=True)
+                self._push_alert({"alert_type": "EMERGENCY_STOP", "symbol": "SYSTEM",
+                                  "error": "Emergency STOP from app — no new trades until resumed "
+                                           "on the MT5 machine."})
+            elif outcome == "ignored_stale":
+                log.info("App STOP command predates the last resume — ignored")
         except Exception as e:
             log.error(f"Error handling command: {e}")
+
+    def _apply_control_state(self, force: bool = False) -> None:
+        """Re-read control.json (CLI --halt/--resume reach a running bot) and publish it."""
+        now_ts = time_module.time()
+        if not force and now_ts - self._control_checked_at < self.CONTROL_RELOAD:
+            return
+        self._control_checked_at = now_ts
+        state  = control.load()
+        halted = bool(state.get("halted"))
+        if halted != self.halted or force:
+            if halted != self.halted:
+                log.warning(f"HALTED — {state.get('reason', '')}" if halted
+                            else "Halt cleared — trading resumes at the next bar")
+            self.halted = halted
+            self._update_status({
+                "is_running":  not halted,
+                "halted":      halted,
+                "halt_reason": state.get("reason") if halted else None,
+                "halted_at":   state.get("halted_at") if halted else None,
+            })
 
     # ═══════════════════════════════════════════════════════════════
     # UNIVERSE — every forex pair the account can trade
@@ -475,16 +510,18 @@ class BraveBot:
             account = mt5.account_info()
             if account:
                 health["account_trade_allowed"] = account.trade_allowed
-                health["account_mode"] = (
-                    "DEMO" if account.trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0) else "LIVE"
-                )
+                health["account_mode"] = account_mode(account)
                 health["balance"] = account.balance
                 health["equity"]  = account.equity
+        except LiveAccountError:
+            raise   # a reconnect landed on a non-demo account — stop the bot
         except Exception as e:
             log.error(f"Health check error: {e}")
 
+        health["halted"] = self.halted
         healthy = all((health["mt5_connected"], health["account_trade_allowed"],
                        health["terminal_autotrading_enabled"],
+                       health["account_mode"] == "DEMO",
                        health["firebase_connected"] or not self.firebase_enabled))
         health["status"] = "HEALTHY" if healthy else "DEGRADED"
         log.info("Health check PASSED" if healthy else "Health check DEGRADED — review logs")
@@ -514,12 +551,16 @@ class BraveBot:
     # ═══════════════════════════════════════════════════════════════
 
     def _run_cycle(self) -> None:
+        # The account can be switched in the terminal while the bot runs.
+        # LiveAccountError propagates out of run() and stops the process.
+        require_demo(mt5.account_info())
+
         if self._daily_loss_limit_hit():
             return
 
         open_markets = self._open_markets()
         if not open_markets:
-            self._update_status({"is_running": True, "trading_active": False})
+            self._update_status({"trading_active": False, "paused_reason": None})
             return
 
         config = {
@@ -563,8 +604,8 @@ class BraveBot:
 
         account = mt5.account_info()
         self._update_status({
-            "is_running":       True,
             "trading_active":   True,
+            "paused_reason":    None,
             "open_markets":     len(open_markets),
             "last_cycle_at":    datetime.now(timezone.utc).isoformat(),
             "last_cycle_secs":  round(elapsed, 2),
@@ -575,7 +616,13 @@ class BraveBot:
         })
 
     def _daily_loss_limit_hit(self) -> bool:
-        """Pause the bot for the day once the session drawdown limit is reached."""
+        """
+        True while today's loss limit holds — checked every bar, never latched.
+
+        It used to set is_running=False, which only an app START could undo, so
+        the pause outlived its day. Now it is a gate: once the risk session
+        rolls to a new day the check passes again by itself.
+        """
         account = mt5.account_info()
         if account is None:
             log.warning("No account info — skipping loss-limit check")
@@ -585,12 +632,15 @@ class BraveBot:
         if not hit:
             return False
 
-        session_pnl, _ = session_metrics(account)
-        log.warning(f"{reason} — bot paused for today")
-        self.is_running = False
-        self._update_status({"is_running": False, "trading_active": False,
-                             "paused_reason": "DAILY_LOSS_LIMIT", "pnl_at_pause": session_pnl})
-        self._push_alert({"alert_type": "DAILY_LOSS_LIMIT", "symbol": "SYSTEM", "error": reason})
+        today = datetime.now(timezone.utc).date()
+        if self._loss_limit_alerted != today:
+            # Once per day, not once per bar
+            self._loss_limit_alerted = today
+            session_pnl, _ = session_metrics(account)
+            log.warning(f"{reason} — no new trades for the rest of the day")
+            self._update_status({"trading_active": False, "paused_reason": "DAILY_LOSS_LIMIT",
+                                 "pnl_at_pause": session_pnl})
+            self._push_alert({"alert_type": "DAILY_LOSS_LIMIT", "symbol": "SYSTEM", "error": reason})
         return True
 
     # ═══════════════════════════════════════════════════════════════
@@ -741,27 +791,40 @@ class BraveBot:
     # MAIN LOOP
     # ═══════════════════════════════════════════════════════════════
 
-    def _resume_run_state(self) -> bool:
-        """
-        The run/pause state the app last set, or True in LOCAL MODE.
-
-        A Stop from the app must survive a restart, or the operator sees
-        "stopped" and gets a bot that trades. A DAILY_LOSS_LIMIT pause is
-        scoped to its day; the limiter re-applies it if it still holds.
-        """
-        if not self.firebase_enabled:
-            return True
-        status = self._stored_status
-        if not isinstance(status, dict) or "is_running" not in status:
-            return True
-        if str(status.get("paused_reason") or "") == "DAILY_LOSS_LIMIT":
-            return True
-        resumed = bool(status.get("is_running"))
-        log.info(f"Resuming app run state: {'RUNNING' if resumed else 'PAUSED — press Start in the app'}")
-        return resumed
-
     def _next_bar_at(self, now_ts: float) -> float:
         return (now_ts // self.BAR_SECONDS + 1) * self.BAR_SECONDS + self.BAR_CLOSE_DELAY
+
+    def _tick(self, now_ts: float, next_bar: float) -> float:
+        """
+        One pass of the main loop. Returns when the next bar is due.
+
+        Monitoring runs on every tick, halted or not: open positions must be
+        reconciled to their close and the dashboard kept current. Only the
+        evaluation cycle — the one place new trades come from — is skipped.
+        """
+        self._apply_control_state()
+        self._update_fast_status()
+        self._reconcile_closed_trades()
+
+        if now_ts < next_bar:
+            return next_bar
+
+        try:
+            if (datetime.now() - self.last_health_check).total_seconds() >= self.HEALTH_CHECK_INTERVAL:
+                self._health_check()
+            self._refresh_universe()
+            if self.halted:
+                self._update_status({"trading_active": False})
+            else:
+                self._run_cycle()
+        except LiveAccountError:
+            raise
+        except Exception as e:
+            log.error(f"Cycle error: {e}")
+            traceback.print_exc()
+        # Schedule from *now*: if a cycle overran, skip the bars it missed
+        # rather than firing a burst of stale evaluations
+        return self._next_bar_at(time_module.time())
 
     def run(self) -> None:
         log.info("=" * 60)
@@ -771,54 +834,35 @@ class BraveBot:
         log.info(f"Pruning: after {PRUNE_MIN_TRADES} trades if expectancy < {PRUNE_MIN_EXPECTANCY_R}R "
                  f"or PF < {PRUNE_MIN_PROFIT_FACTOR}")
         log.info(f"Risk: {MAX_TRADES}/symbol, {MAX_OPEN_TOTAL} total, daily loss {DAILY_LOSS_LIMIT_PCT:.0%}")
+        if self.halted:
+            state = control.load()
+            log.warning(f"Starting HALTED ({state.get('reason', 'unknown reason')}) — monitoring only. "
+                        "Clear with: python src/bot.py --resume")
         log.info("=" * 60)
 
-        self.is_running = self._resume_run_state()
-        self._update_status({"is_running": self.is_running, "bot_version": BOT_VERSION})
+        self._update_status({"bot_version": BOT_VERSION, "bot_online": True})
+        self._apply_control_state(force=True)
         self._health_check()
 
         next_bar = self._next_bar_at(time_module.time())
-        paused_logged = False
 
         try:
             while True:
-                now_ts = time_module.time()
-
-                if not self.is_running:
-                    if not paused_logged:
-                        log.info("Bot paused — waiting for Start from the app...")
-                        paused_logged = True
-                    next_bar = self._next_bar_at(now_ts)
-                    time_module.sleep(1)
-                    continue
-                paused_logged = False
-
-                self._update_fast_status()
-                self._reconcile_closed_trades()
-
-                if now_ts >= next_bar:
-                    try:
-                        if (datetime.now() - self.last_health_check).total_seconds() >= self.HEALTH_CHECK_INTERVAL:
-                            self._health_check()
-                        self._refresh_universe()
-                        self._run_cycle()
-                    except Exception as e:
-                        log.error(f"Cycle error: {e}")
-                        traceback.print_exc()
-                    # Schedule from *now*: if a cycle overran, skip the bars it
-                    # missed rather than firing a burst of stale evaluations
-                    next_bar = self._next_bar_at(time_module.time())
-
+                next_bar = self._tick(time_module.time(), next_bar)
                 time_module.sleep(1)
 
         except KeyboardInterrupt:
             log.info("Bot stopped (Ctrl+C)")
+        except LiveAccountError as e:
+            log.critical(f"STOPPING — {e}")
+            self._push_alert({"alert_type": "LIVE_ACCOUNT_REFUSED", "symbol": "SYSTEM", "error": str(e)})
         except Exception as e:
             log.error(f"Critical error: {e}")
             traceback.print_exc()
         finally:
-            self.is_running = False
-            self._update_status({"is_running": False, "trading_active": False})
+            # bot_online, not is_running: a shutdown is not an operator's STOP,
+            # and nothing reads this back at startup.
+            self._update_status({"bot_online": False, "trading_active": False})
             try:
                 mt5.shutdown()
             except Exception:
@@ -829,6 +873,23 @@ class BraveBot:
 # ── CLI ───────────────────────────────────────────────────────────────
 def _cli(argv: list[str]) -> bool:
     """Handle maintenance flags that don't need the bot running. True if handled."""
+    if "--halt" in argv:
+        state = control.halt("emergency stop from terminal", control.SOURCE_TERMINAL)
+        print(f"HALTED — {state.get('reason')} (since {state.get('halted_at')}). "
+              "A running bot stops opening trades within a few seconds.")
+        return True
+
+    if "--resume" in argv:
+        before = control.load()
+        control.resume()   # always stamps resumed_at, so it also pre-clears an old app STOP
+        if before.get("halted"):
+            print(f"Resumed. Cleared halt: {before.get('reason')} "
+                  f"(by {before.get('source')}, since {before.get('halted_at')}).")
+        else:
+            print("Was not halted.")
+        print("Earlier STOP commands from the app are now ignored; a new STOP halts again.")
+        return True
+
     if "--logout" in argv:
         print("Saved broker session cleared — you will be prompted next run."
               if mt5_credentials.clear_session() else "No saved broker session.")
@@ -882,6 +943,9 @@ if __name__ == "__main__":
     except ConfigError as e:
         log.error(str(e))
         sys.exit(1)
+    except LiveAccountError as e:
+        log.critical(f"REFUSING TO TRADE — {e}")
+        sys.exit(2)
     except Exception as e:
         log.error(f"Failed to start: {e}")
         traceback.print_exc()

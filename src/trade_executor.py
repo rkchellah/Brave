@@ -6,6 +6,7 @@ only caller of place_order(), so risk sizing, price rounding and error
 handling live in one place.
 
 Guarantees:
+    * Orders are refused on any account that is not DEMO (safety.py)
     * Signal fields are validated before anything is sent to the broker
     * Lot size is risk-based (RISK_PER_TRADE_PCT of balance), clamped to the
       symbol's volume_min/volume_max/volume_step and to LOT_SIZE as a ceiling
@@ -23,6 +24,7 @@ import logging
 import MetaTrader5 as mt5
 
 from config import LOT_SIZE, RISK_PER_TRADE_PCT
+from safety import LiveAccountError, require_demo
 from trade_logger import log_execution
 
 log = logging.getLogger(__name__)
@@ -179,6 +181,13 @@ def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave")
         account = mt5.account_info()
         if account is None:
             raise ExecutionError(f"[{symbol}] No MT5 account info — terminal disconnected?")
+        # Last line of defence: the account is re-read here, immediately before
+        # order_send, because the terminal can be switched to another account
+        # while the bot runs.
+        try:
+            require_demo(account)
+        except LiveAccountError as e:
+            raise ExecutionError(f"[{symbol}] ORDER REFUSED — {e}") from e
         if not account.trade_allowed:
             raise ExecutionError(f"[{symbol}] Trading not allowed on this account")
 

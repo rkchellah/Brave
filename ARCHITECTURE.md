@@ -5,7 +5,7 @@
 
 ## What Brave Is
 
-Brave is a forex trading agent built to let data decide. It runs **one** strategy (analysis on M15 + M5, execution on M1) across every forex pair the MT5 account offers. It gates each signal on news, logs every evaluation with its features, and disables pairs whose closed-trade results fail a threshold. The phone app is monitoring-only, with a Start/Stop kill switch.
+Brave is a forex trading agent built to let data decide. It runs **one** strategy (analysis on M15 + M5, execution on M1) across every forex pair the MT5 account offers. It gates each signal on news, logs every evaluation with its features, and disables pairs whose closed-trade results fail a threshold. The phone app is monitoring-only; its one control is an emergency STOP. Demo accounts only: the bot refuses any other account type at startup, every cycle and every order (`safety.py`).
 
 Demo first, verified on Myfxbook. Live only once the data proves an edge.
 
@@ -18,6 +18,9 @@ Demo first, verified on Myfxbook. Live only once the data proves an edge.
 - Comments explain *why*, never *what*
 - Every trade action is logged; every strategy evaluation is logged
 - No order without SL and TP
+- No order on a non-DEMO account; no setting may allow one
+- The app can halt the bot, never resume it (`python src/bot.py --resume` on the MT5 machine)
+- Tests in `tests/` must pass: `python -m pytest`
 - Trading rules live only in `strategy.py`; bump `STRATEGY_VERSION` on any rule change
 - Measure in R, not money: the lot ceiling makes dollar risk differ between pairs
 - Update `README.md` when code changes
@@ -150,9 +153,9 @@ Bot writes, app reads. The app writes only `commands`.
 users/{USER_ID}/
   bot_status/         balance, equity, profit, open_positions, session_pnl(_pct),
                       is_running, paused_reason, active_strategy, last_cycle_at, last_cycle_secs
-  commands/           action: start|stop, timestamp            ← app writes
+  commands/           action: stop, timestamp (no start)       ← app writes
   health/             mt5_connected, terminal_autotrading_enabled, account_trade_allowed,
-                      account_mode DEMO|LIVE, universe_size, active_pairs, status
+                      account_mode DEMO|CONTEST|REAL|UNKNOWN, halted, universe_size, active_pairs, status
   strategy/           name, version, params{}, pruning{}, risk{}
   pair_performance/   pairs/{key}: symbol, status, verdict, trades, wins, win_rate,
                       expectancy_r, profit_factor, total_r, pnl, reason, since; updated_at

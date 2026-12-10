@@ -44,8 +44,9 @@ brave-app/node_modules/
 brave-app/.expo/
 brave-app/.env
 
-# Test files (optional)
-test_*.py
+# Scratch test scripts at the project root only — tests/ is tracked
+/test_*.py
+.pytest_cache/
 # Legacy sentiment service logs
 sentiment_log*
 

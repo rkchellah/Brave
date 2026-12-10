@@ -189,13 +189,17 @@ INFO: Brave bot ready
 INFO: Health check PASSED
 ```
 
-The bot resumes the run state the app last set (START/STOP). Every minute it logs
+If the account is not DEMO the bot logs REFUSING TO TRADE and exits (code 2).
+If it was halted (app STOP or --halt) it starts halted: monitoring only, no new
+trades, until you run --resume. Every minute it logs
 one cycle line: `Cycle: <pairs> pairs in <seconds>s — <n> signal(s), <n> executed, <n> paused for news`.
 
 Useful commands:
 
 ```powershell
 & ".\.venv\Scripts\python.exe" src/bot.py --pairs          # per-pair performance
+& ".\.venv\Scripts\python.exe" src/bot.py --halt           # emergency stop
+& ".\.venv\Scripts\python.exe" src/bot.py --resume         # clear a halt
 & ".\.venv\Scripts\python.exe" src/bot.py --enable EURJPY   # re-enable a pruned pair
 ```
 

@@ -1,0 +1,4 @@
+# Brave — development/test dependencies (not needed to run the bot)
+#   & ".\.venv\Scripts\python.exe" -m pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=8.0

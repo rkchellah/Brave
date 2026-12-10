@@ -41,6 +41,7 @@ from langgraph.graph import END, StateGraph
 from config import DAILY_LOSS_LIMIT_PCT, MAX_OPEN_TOTAL, MAX_TRADES
 from news_fetcher import fetch_news_for_symbol, format_headlines_for_llm
 from risk import daily_loss_limit_hit
+from safety import account_mode, is_demo
 from strategy import STRATEGY_NAME, STRATEGY_VERSION, Strategy
 from trade_executor import ExecutionError, place_order, validate_signal
 from trade_logger import log_evaluation, log_signal
@@ -290,6 +291,8 @@ def node_risk_check(state: BraveState) -> BraveState:
         account = mt5.account_info()
         if account is None:
             return _risk_fail(state, "No MT5 account info — terminal disconnected?")
+        if not is_demo(account):
+            return _risk_fail(state, f"Account is {account_mode(account)}, not DEMO — trading refused")
         if not account.trade_allowed:
             return _risk_fail(state, "Trading not allowed on this account")
 

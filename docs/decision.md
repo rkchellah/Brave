@@ -116,3 +116,60 @@ placeholders. The plan in handover.md is written to this standard.
 **Implementation (Agent):** committed on a new branch
 `v4-single-strategy` rather than directly on `main`, so `main` stays a clean
 rollback point until the first demo run passes. Merging is the owner's call.
+
+## 2026-12-11
+
+The owner's plan, `brave-plan.md` (Google Drive, Brain 🧠/projects), is now the
+rulebook for v4. Where it conflicts with D5–D7 above, the plan wins.
+
+### D14 — Fixed low-spread pairs; pruning off (Owner) — supersedes D6
+**Decision:** a fixed `SYMBOLS` list. First measure the average spread of each
+major on the RoboForex demo and propose the 3–4 lowest. Auto-disabling pairs
+is turned off (it would change the rules mid-test); per-pair stats stay for the
+dashboard. **Status:** not built yet (build step 8).
+
+### D15 — News: calendar blackout gates; DeepSeek is dashboard-only (Owner) — supersedes D5
+**Decision:** trading uses the ForexFactory blackout only. If the calendar
+cannot be loaded, skip trades. DeepSeek runs on a timer (every 15 min per
+pair) for the dashboard, never blocks a trade, and its latest verdict is logged
+on every trade row. **Status:** not built yet (step 6).
+
+### D16 — Guardrail numbers (Owner)
+Risk 0.5% per trade. Daily loss 3% → no new trades until the next UTC day,
+baseline saved to disk. Max 6 trades per hour. 4 losses in a row → 60-minute
+pause. Spread cap 1.5 pips. TP ≥ 4× spread. Overall drawdown 10% from peak
+equity → halt that strategy version. **Status:** not built yet (step 5).
+
+### D17 — Results in money after all costs, R alongside (Owner)
+Stats include opening-deal commission, profit factor, average win/loss in
+money and max drawdown. R is kept alongside. **Status:** not built yet (step 7).
+
+### D18 — Version fingerprint (Owner)
+The bot stores a fingerprint of the strategy parameters per
+`STRATEGY_VERSION` and refuses to start if the parameters changed but the
+version did not. **Status:** not built yet (step 7b).
+
+### D19 — Strategy is the owner's (Owner)
+No M5 layer by default. The agent does not code the strategy rules; the owner
+defines them (step 10). The current baseline in `strategy.py` is not version 1.
+
+### D20 — Demo-only guard (Owner approved, Agent implemented) — built
+`src/safety.py`. Only `ACCOUNT_TRADE_MODE_DEMO` passes; contest, real,
+unknown, missing account info or a missing MT5 constant are refused. Checked
+at startup (`_init_mt5` raises `LiveAccountError`, no retry, exit code 2), at
+the start of every cycle, in RISK_CHECK and in `place_order` immediately
+before `order_send`. No setting can allow a live account.
+
+### D21 — Emergency stop replaces Start/Stop (Owner) — supersedes D7 — built
+**Decision:** the app's only control is STOP. No START, no human in the loop.
+**Implementation (Agent):** `src/control.py`. A halt is saved to
+`logs/control.json` and survives restarts; it blocks new trades only, while
+status, health and exit reconciliation keep running. Resume is terminal-only:
+`python src/bot.py --resume` (`--halt` also exists). Firebase replays the last
+command on startup, so a STOP is acted on only if its timestamp is newer than
+the last resume. Firebase rules now accept `{action: "stop"}` only.
+**Bugs fixed with it:** (1) the bot restarted paused after every clean
+shutdown, because it read its own `is_running=False` back from Firebase;
+(2) the daily loss limit latched until an app START — it is now a per-bar gate
+that lifts by itself (UTC day and on-disk baseline come in step 5);
+(3) exits were not reconciled while paused.
