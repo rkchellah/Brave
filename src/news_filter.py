@@ -1,11 +1,16 @@
 # news_filter.py — Economic Calendar News Filter
 # ─────────────────────────────────────────────────────────────────────
 # Fetches ForexFactory's weekly calendar (unofficial JSON endpoint).
-# Returns True if it is safe to trade a symbol right now, False if a
-# high-impact event is within the PAUSE_BEFORE or PAUSE_AFTER window.
+# blackout_status() says whether a symbol may trade right now: not within
+# PAUSE_BEFORE_MIN / PAUSE_AFTER_MIN of a high-impact event on one of its
+# currencies. This is the only news gate (D15, D24).
 #
-# Called once per signal-check cycle — result is cached for
-# CACHE_TTL_SECONDS so we don't hammer the endpoint every 60 s.
+# Fails closed (D15): no trade when the calendar cannot be loaded, when the
+# last good load is older than MAX_CALENDAR_AGE_MIN (a failed refresh across
+# the weekly rollover would otherwise leave last week's events in force), or
+# when the symbol has no currency mapping.
+#
+# The calendar is cached for CACHE_TTL_SECONDS.
 # ─────────────────────────────────────────────────────────────────────
 
 import logging
@@ -20,14 +25,17 @@ PAUSE_BEFORE_MIN    = 30          # Pause this many minutes BEFORE event
 PAUSE_AFTER_MIN     = 30          # Pause this many minutes AFTER event
 CACHE_TTL_SECONDS   = 300         # Re-fetch calendar every 5 minutes
 REQUEST_TIMEOUT     = 10          # Seconds before giving up on the request
+MAX_CALENDAR_AGE_MIN = 120        # Older than this since the last good load → fail closed
 
-# Currencies that affect each symbol.
-#
-# A symbol missing from this map is NOT blocked by is_safe_to_trade — it falls
-# through as "unknown, don't block". That is a fail-open path, so every symbol
-# the bot can trade must appear here. Call unmapped_symbols() at startup to
-# assert that; USDCAD and EURCHF shipped in SYMBOLS without entries here and
-# traded through high-impact news windows unfiltered as a result.
+# blackout_status() states
+CLEAR         = "CLEAR"
+BLACKOUT      = "BLACKOUT"
+CALENDAR_DOWN = "CALENDAR_DOWN"
+UNMAPPED      = "UNMAPPED"
+
+# Currencies that affect each symbol. A symbol missing from this map cannot
+# be checked against the calendar, so it is not allowed to trade (UNMAPPED).
+# The bot registers every symbol it discovers by MT5's base/profit currency.
 SYMBOL_CURRENCIES: dict[str, list[str]] = {
     "EURUSD": ["EUR", "USD"],
     "GBPUSD": ["GBP", "USD"],
@@ -67,10 +75,8 @@ def register_symbol(symbol: str, currencies: list[str]) -> None:
 
 def unmapped_symbols(symbols: list[str]) -> list[str]:
     """
-    Symbols with no SYMBOL_CURRENCIES entry — the news filter cannot gate these.
-
-    Callers log this at startup: an unmapped symbol trades through news windows
-    silently, which is exactly the failure this returns early warning of.
+    Symbols with no SYMBOL_CURRENCIES entry. These are refused by
+    blackout_status(); the bot logs them at startup so the cause is visible.
     """
     return [s for s in symbols if s.upper() not in SYMBOL_CURRENCIES]
 
@@ -104,13 +110,15 @@ class NewsFilter:
 
     Usage:
         nf = NewsFilter()
-        if not nf.is_safe_to_trade("EURUSD"):
-            return None   # skip — high-impact event nearby
+        state, reason = nf.blackout_status("EURUSD")
+        if state != CLEAR:
+            ...   # no new trade
     """
 
     def __init__(self):
         self._events: list[dict]    = []
         self._last_fetch: datetime | None = None
+        self._last_success: datetime | None = None
         # True when the last fetch/parse failed — fail closed until a good load
         self._fetch_failed: bool    = False
 
@@ -118,69 +126,90 @@ class NewsFilter:
     # PUBLIC
     # ═══════════════════════════════════════════════════════════════
 
-    def is_safe_to_trade(self, symbol: str) -> bool:
-        """
-        Returns False if a high-impact event affecting this symbol
-        falls within PAUSE_BEFORE_MIN or PAUSE_AFTER_MIN of now.
-
-        If the calendar fetch/parse failed, returns False (fail closed)
-        so a broken filter cannot silently allow trading through news.
-        A genuinely empty successful load is treated as a quiet week.
-        """
+    def blackout_status(self, symbol: str, now: datetime | None = None) -> tuple[str, str]:
+        """(state, reason). Only CLEAR allows a new trade."""
         self._refresh_if_stale()
+        now = now or datetime.now(timezone.utc)
 
-        if not self._events:
-            if self._fetch_failed:
-                log.warning(
-                    "NewsFilter: calendar fetch/parse failed — "
-                    "trading paused as a precaution"
-                )
-                return False
-            log.info(
-                "NewsFilter: no high-impact events this week "
-                "(calendar loaded successfully, empty or no usable rows)"
-            )
-            return True
+        if self._last_success is None:
+            return CALENDAR_DOWN, "Economic calendar could not be loaded"
+        age_min = (now - self._last_success).total_seconds() / 60
+        if age_min > MAX_CALENDAR_AGE_MIN:
+            return CALENDAR_DOWN, f"Economic calendar last loaded {age_min:.0f} min ago"
 
         currencies = SYMBOL_CURRENCIES.get(symbol.upper(), [])
         if not currencies:
-            # Fail-open by design — but loudly, so an unmapped symbol shows up
-            # in the log instead of quietly trading through every news window.
-            log.warning(
-                f"NewsFilter: [{symbol}] not in SYMBOL_CURRENCIES — "
-                "news filtering is INACTIVE for this symbol"
-            )
-            return True
+            return UNMAPPED, f"{symbol} has no currency mapping for the news calendar"
 
-        now      = datetime.now(timezone.utc)
-        pause_before = timedelta(minutes=PAUSE_BEFORE_MIN)
-        pause_after  = timedelta(minutes=PAUSE_AFTER_MIN)
+        event = self._blocking_event(currencies, now)
+        if event is not None:
+            t = event["_parsed_time"]
+            return BLACKOUT, (f"News blackout: {event.get('title', 'event')} ({event['currency']}) "
+                              f"at {t.strftime('%H:%M')} UTC")
+        return CLEAR, ""
 
+    def _blocking_event(self, currencies: list[str], now: datetime) -> dict | None:
+        before, after = timedelta(minutes=PAUSE_BEFORE_MIN), timedelta(minutes=PAUSE_AFTER_MIN)
         for event in self._events:
-            if event.get("impact") != "High":
+            if event.get("impact") != "High" or event.get("currency") not in currencies:
                 continue
+            t = event.get("_parsed_time")
+            if t is not None and t - before <= now <= t + after:
+                return event
+        return None
 
-            event_currency = event.get("currency", "")
-            if event_currency not in currencies:
+    def high_impact_today(self, currencies: list[str], now: datetime | None = None) -> list[dict]:
+        """Today's (UTC) high-impact events for these currencies, for the app."""
+        self._refresh_if_stale()
+        now = now or datetime.now(timezone.utc)
+        wanted = {c.upper() for c in currencies}
+        before, after = timedelta(minutes=PAUSE_BEFORE_MIN), timedelta(minutes=PAUSE_AFTER_MIN)
+        out = []
+        for e in self._events:
+            t = e.get("_parsed_time")
+            if e.get("impact") != "High" or e.get("currency") not in wanted or t is None:
                 continue
-
-            event_time = event.get("_parsed_time")
-            if event_time is None:
+            if t.date() != now.date():
                 continue
+            out.append({
+                "time":         t.isoformat(),
+                "currency":     e["currency"],
+                "title":        str(e.get("title") or ""),
+                "window_start": (t - before).isoformat(),
+                "window_end":   (t + after).isoformat(),
+                "in_blackout":  t - before <= now <= t + after,
+                "done":         now > t + after,
+            })
+        return sorted(out, key=lambda x: x["time"])
 
-            window_start = event_time - pause_before
-            window_end   = event_time + pause_after
+    def next_blackout(self, currencies: list[str], now: datetime | None = None) -> dict | None:
+        """The current or next blackout window for these currencies, or None this week."""
+        self._refresh_if_stale()
+        now = now or datetime.now(timezone.utc)
+        wanted = {c.upper() for c in currencies}
+        before, after = timedelta(minutes=PAUSE_BEFORE_MIN), timedelta(minutes=PAUSE_AFTER_MIN)
+        upcoming = [e for e in self._events
+                    if e.get("impact") == "High" and e.get("currency") in wanted
+                    and e.get("_parsed_time") is not None and e["_parsed_time"] + after >= now]
+        if not upcoming:
+            return None
+        e = min(upcoming, key=lambda x: x["_parsed_time"])
+        t = e["_parsed_time"]
+        return {"time": t.isoformat(), "currency": e["currency"], "title": str(e.get("title") or ""),
+                "window_start": (t - before).isoformat(), "window_end": (t + after).isoformat()}
 
-            if window_start <= now <= window_end:
-                log.warning(
-                    f"NewsFilter: [{symbol}] HIGH-IMPACT event nearby — "
-                    f"{event.get('title', 'Unknown')} ({event_currency}) "
-                    f"@ {event_time.strftime('%H:%M UTC')} | "
-                    f"Window: {window_start.strftime('%H:%M')}–{window_end.strftime('%H:%M')} UTC"
-                )
-                return False
+    @property
+    def calendar_ok(self) -> bool:
+        return (self._last_success is not None and
+                (datetime.now(timezone.utc) - self._last_success).total_seconds() / 60
+                <= MAX_CALENDAR_AGE_MIN)
 
-        return True
+    def is_safe_to_trade(self, symbol: str) -> bool:
+        """True only when blackout_status() is CLEAR."""
+        state, reason = self.blackout_status(symbol)
+        if state != CLEAR:
+            log.warning(f"NewsFilter: [{symbol}] {state} — {reason}")
+        return state == CLEAR
 
     # ═══════════════════════════════════════════════════════════════
     # INTERNAL
@@ -241,6 +270,7 @@ class NewsFilter:
 
             self._events       = parsed
             self._last_fetch   = datetime.now(timezone.utc)
+            self._last_success = self._last_fetch
             self._fetch_failed = False
 
             high_impact = [e for e in parsed if e.get("impact") == "High"]

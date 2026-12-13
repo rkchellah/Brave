@@ -108,7 +108,7 @@ FEATURE_NAMES = (
 # Stages, in pipeline order. The stage an evaluation stopped at is logged, so
 # counting stages over a week shows which rule filters the most.
 STAGES = (
-    "news_pause",      # set by bot.py: high-impact event window, strategy not run
+    "news_pause",      # no longer emitted: the news blackout now runs after DETECT (graph.py)
     "no_data",
     "blocked_hour",
     "m15_no_trend",

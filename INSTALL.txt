@@ -11,8 +11,7 @@ Windows only. The MetaTrader5 Python package has no Linux or macOS build.
 - MetaTrader 5 terminal installed
 - A broker account reachable from MT5 (demo until the pipeline is verified)
 - Firebase project with Realtime Database enabled
-- Finnhub account (finnhub.io) — free tier is enough
-- DeepSeek account (platform.deepseek.com)
+- Finnhub account (finnhub.io) — free tier is enough (headlines for the app only)
 
 ---
 
@@ -93,7 +92,6 @@ notepad .env
 ```
 
 ```
-DEEPSEEK_API_KEY=sk-...
 FINNHUB_API_KEY=...
 FIREBASE_DATABASE_URL=https://your-project-default-rtdb.firebaseio.com/
 USER_ID=your_firebase_uid
@@ -114,8 +112,8 @@ environment variable  >  .env  >  config.py default
 Both `.env` and `config.py` are gitignored; `.env.example` is committed as the
 template, so never put a real key in it.
 
-There is no MANUAL mode: every signal that passes the news gate and risk checks
-is executed. Use a DEMO account until the data proves an edge — the startup log
+There is no MANUAL mode: every signal that passes the news blackout, the
+guardrails and the risk checks is executed. Use a DEMO account until the data proves an edge — the startup log
 says DEMO or LIVE.
 
 Create config.py from the template (it is gitignored):
@@ -190,16 +188,17 @@ INFO: Health check PASSED
 ```
 
 If the account is not DEMO the bot logs REFUSING TO TRADE and exits (code 2).
-If it was halted (app STOP or --halt) it starts halted: monitoring only, no new
-trades, until you run --resume. Every minute it logs
-one cycle line: `Cycle: <pairs> pairs in <seconds>s — <n> signal(s), <n> executed, <n> paused for news`.
+If it was stopped (app STOP or --halt) it starts stopped: monitoring only, no new
+trades, until START in the app or --resume. Every minute it logs
+one cycle line: `Cycle: <pairs> pairs in <seconds>s — <n> signal(s), <n> executed, <n> blocked`.
 
 Useful commands:
 
 ```powershell
 & ".\.venv\Scripts\python.exe" src/bot.py --pairs          # per-pair performance
-& ".\.venv\Scripts\python.exe" src/bot.py --halt           # emergency stop
-& ".\.venv\Scripts\python.exe" src/bot.py --resume         # clear a halt
+& ".\.venv\Scripts\python.exe" src/bot.py --halt           # stop new trades
+& ".\.venv\Scripts\python.exe" src/bot.py --resume         # start again
+& ".\.venv\Scripts\python.exe" src/bot.py --clear-drawdown-halt   # PC only
 & ".\.venv\Scripts\python.exe" src/bot.py --enable EURJPY   # re-enable a pruned pair
 ```
 
@@ -251,8 +250,9 @@ Known and non-blocking. Emitted by LangChain on import.
 No symbol reported a fresh tick. Normal at weekends.
 
 **A signal was logged but no order was placed**
-Check the `outcome` column in logs/trade_log.csv: NEWS_BLOCKED (DeepSeek said OPPOSE),
-RISK_FAIL (open-trade cap or daily loss limit — see risk_check_result), or
+Check the `outcome` column in logs/trade_log.csv: NEWS_BLOCKED (blackout, or
+calendar unavailable — see news_reason), RISK_FAIL (open-trade cap, a guardrail
+or the spread — see risk_check_result), or
 EXECUTION_FAILED (broker rejection — see the Activity alerts or brave_bot.log).
 
 **`Cycle took over half a bar`**

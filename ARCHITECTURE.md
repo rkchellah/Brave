@@ -19,7 +19,7 @@ Demo first, verified on Myfxbook. Live only once the data proves an edge.
 - Every trade action is logged; every strategy evaluation is logged
 - No order without SL and TP
 - No order on a non-DEMO account; no setting may allow one
-- The app can halt the bot, never resume it (`python src/bot.py --resume` on the MT5 machine)
+- The app can STOP and START new trades (D22); START never clears a guardrail halt (`guardrails.py`)
 - Tests in `tests/` must pass: `python -m pytest`
 - Trading rules live only in `strategy.py`; bump `STRATEGY_VERSION` on any rule change
 - Measure in R, not money: the lot ceiling makes dollar risk differ between pairs
@@ -32,31 +32,35 @@ Demo first, verified on Myfxbook. Live only once the data proves an edge.
 
 ```
    bot.py — universe discovery (SYMBOLS=ALL → every FULL-trade forex symbol)
-        │   registers each symbol's base/profit currency with news_filter + news_fetcher
+        │   registers each symbol's base/profit currency with news_filter
         ▼
-   each closed M1 bar (+2 s), each OPEN pair:
-        │
-        ├─ news_filter: high-impact event ±30 min → log stage=news_pause, skip
+   each closed M1 bar (+2 s): guardrail status → bot_status/guardrails;
+   unless STOPPED, for each OPEN pair:
         ▼
    graph.py ── DETECT ──── strategy.analyze() → log_evaluation()  (every call)
         │        no signal → END
         │        signal on DISABLED pair → END (shadow signal, evaluation log only)
         ▼
-            ANALYSE ─── Finnhub → DeepSeek → CONFIRM / OPPOSE / UNCERTAIN / UNAVAILABLE
-        │        OPPOSE → END                       └→ Firebase news_analysis/
+            NEWS ────── news_filter.blackout_status(): CLEAR / BLACKOUT /
+        │           CALENDAR_DOWN / UNMAPPED.  Not CLEAR → END (SETUP_BLOCKED alert)
         ▼
-            RISK_CHECK  per-pair open, account-wide open, daily loss, signal sanity
-        │        fail → END
+            RISK_CHECK  per-pair open, account-wide open, demo, guardrails.check()
+        │           (daily loss, drawdown halt, loss streak, trades/hour),
+        │           spread ≤ 1.5 pips and TP ≥ 4× spread, signal sanity
+        │        fail → END (SETUP_BLOCKED alert)
         ▼
-            EXECUTE ─── trade_executor.place_order() → MT5 (comment "Brave <signal_id>")
+            EXECUTE ─── trade_executor.place_order(): spread re-checked at send
+                        → MT5 (comment "Brave <signal_id>")
                               └→ alerts/ TRADE_EXECUTED, logs/trades/*.csv
         │
-   trade_log.csv row for every signal that reached ANALYSE
+   trade_log.csv row for every signal that left DETECT
         │
    every 15 s: bot reconciles closed tickets from history_deals_get
         → exit_time, exit_price, exit_reason, pnl, r_multiple
         → pair_stats.refresh() → disable failing pairs → alerts/ PAIR_DISABLED
         → Firebase pair_performance/
+   every 5 min: news/ ← calendar (today, next blackout) + Finnhub headlines by currency
+   every tick:  guardrails.observe(): UTC-day start equity, peak equity → drawdown halt
 ```
 
 ---
@@ -98,8 +102,8 @@ Candle shape: `{time, open, high, low, close, volume, spread}`.
 | Node | Responsibility | Failure behaviour |
 |---|---|---|
 | `detect` | Run the strategy, log the evaluation, validate the signal | No signal / disabled pair / malformed → END |
-| `analyse` | News gate. Verdicts cached 5 min per (symbol, direction), matching the Finnhub feed cache | Outage → `UNAVAILABLE`, does not block |
-| `risk_check` | `MAX_TRADES` per pair, `MAX_OPEN_TOTAL` across account, daily loss, sanity | Any failure → END |
+| `news` | Calendar blackout ±30 min around high-impact events | Calendar down, stale (> 2 h) or pair unmapped → END (fail closed) |
+| `risk_check` | `MAX_TRADES` per pair, `MAX_OPEN_TOTAL` across account, demo, guardrails, spread, sanity | Any failure → END; guardrails missing → END |
 | `execute` | `place_order()`, push alert | Structured failure → `EXECUTION_FAILED` alert |
 
 trade_log `outcome`: `EXECUTED`, `EXECUTION_FAILED`, `NEWS_BLOCKED`, `RISK_FAIL`.
@@ -153,19 +157,20 @@ Bot writes, app reads. The app writes only `commands`.
 users/{USER_ID}/
   bot_status/         balance, equity, profit, open_positions, session_pnl(_pct),
                       is_running, paused_reason, active_strategy, last_cycle_at, last_cycle_secs
-  commands/           action: stop, timestamp (no start)       ← app writes
+  commands/           action: stop | start, timestamp          ← app writes
   health/             mt5_connected, terminal_autotrading_enabled, account_trade_allowed,
                       account_mode DEMO|CONTEST|REAL|UNKNOWN, halted, universe_size, active_pairs, status
-  strategy/           name, version, params{}, pruning{}, risk{}
+  strategy/           name, version, params{}, pruning{}, risk{} (incl. guardrail limits)
   pair_performance/   pairs/{key}: symbol, status, verdict, trades, wins, win_rate,
                       expectancy_r, profit_factor, total_r, pnl, reason, since; updated_at
-  news_analysis/{key} symbol, direction, verdict, blocked, reason, headlines[], article_count
-  alerts/{push_id}    TRADE_EXECUTED | TRADE_CLOSED | EXECUTION_FAILED | PAIR_DISABLED |
-                      DAILY_LOSS_LIMIT | AUTOTRADING_DISABLED
+  news/               calendar{ok, events_today[], next_blackout, ...}, headlines{ok, by_currency{CCY}}
+  alerts/{push_id}    TRADE_EXECUTED | TRADE_CLOSED | EXECUTION_FAILED | SETUP_BLOCKED |
+                      PAIR_DISABLED | GUARDRAIL | GUARDRAIL_CLEARED | AUTOTRADING_DISABLED |
+                      EMERGENCY_STOP | APP_START | LIVE_ACCOUNT_REFUSED
   market_status/      status{key: OPEN|CLOSED|UNAVAILABLE}, open_count, total
 ```
 
-`{key}` is the symbol with `. $ # [ ] /` replaced by `_`. Obsolete v3 nodes (`pending_signals`, `brave_config`, `bot_config`, `mt5_config`) are removed by `python src/bot.py --cleanup-firebase`.
+`{key}` is the symbol with `. $ # [ ] /` replaced by `_`. Obsolete nodes (v3's `pending_signals`, `brave_config`, `bot_config`, `mt5_config`; v4's `news_analysis`) are removed by `python src/bot.py --cleanup-firebase`.
 
 ---
 
@@ -174,11 +179,13 @@ users/{USER_ID}/
 Environment variable → `.env` → `config.py` default. `validate_config()` raises `ConfigError` on unsafe values.
 
 ```
-DEEPSEEK_API_KEY, FINNHUB_API_KEY
+FINNHUB_API_KEY (headlines for the app only)
 FIREBASE_DATABASE_URL, FIREBASE_CREDENTIALS, USER_ID
 MT5_LOGIN, MT5_SERVER (prompt defaults), MT5_PASSWORD (unattended only), MT5_SESSION_HOURS
 SYMBOLS (ALL | comma list), LOT_SIZE, MAX_TRADES, MAX_OPEN_TOTAL
-RISK_PER_TRADE_PCT, DAILY_LOSS_LIMIT_PCT
+RISK_PER_TRADE_PCT
+DAILY_LOSS_LIMIT_PCT, MAX_DRAWDOWN_PCT, MAX_TRADES_PER_HOUR, LOSS_STREAK_LIMIT,
+LOSS_STREAK_PAUSE_MIN, MAX_SPREAD_PIPS, MIN_TP_SPREAD_RATIO
 PRUNE_MIN_TRADES, PRUNE_MIN_EXPECTANCY_R, PRUNE_MIN_PROFIT_FACTOR
 LOG_DIR
 ```

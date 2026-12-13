@@ -13,6 +13,9 @@ Guarantees:
     * Prices, SL and TP are rounded to the symbol's digits and checked against
       the broker's stops level — no more silently dropped stops on XAUUSD
     * An order is never placed without both SL and TP
+    * The spread cap and the TP >= 4x spread rule (guardrails.spread_check)
+      are re-checked on the tick the order is priced from, right before
+      order_send — the spread at signal time is not enough
     * Unsupported filling modes are retried instead of failing the trade
 
 Fills are recorded through trade_logger.log_execution — every CSV Brave writes
@@ -24,6 +27,7 @@ import logging
 import MetaTrader5 as mt5
 
 from config import LOT_SIZE, RISK_PER_TRADE_PCT
+from guardrails import spread_check
 from safety import LiveAccountError, require_demo
 from trade_logger import log_execution
 
@@ -207,6 +211,10 @@ def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave")
             raise ExecutionError(f"[{symbol}] Price moved past SL/TP (sl={sl}, price={price}, tp={tp})")
         if direction == "SELL" and not (tp < price < sl):
             raise ExecutionError(f"[{symbol}] Price moved past SL/TP (tp={tp}, price={price}, sl={sl})")
+
+        spread_ok, spread_reason, _ = spread_check(info, tick, direction, tp)
+        if not spread_ok:
+            raise ExecutionError(f"[{symbol}] At send: {spread_reason}")
 
         _respect_stops_level(symbol, price, sl, tp, info)
 

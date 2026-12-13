@@ -1,55 +1,99 @@
 # Handover — read this first
 
-## Current state (2026-12-11) — read before the older notes below
+## Current state (2026-12-14) — read before the older notes below
 
 **Rulebook:** the owner's `brave-plan.md` in Google Drive (Brain 🧠/projects).
-Where it conflicts with the 2026-12-06 notes below, the plan wins (see D14–D21).
+Where it conflicts with the 2026-12-06 notes below, the plan wins (see D14–D29).
 
 **Branches:** `v4` (work branch, from `v4-single-strategy`), both pushed to
 GitHub on 2026-12-11. `main` is still v3 and untouched.
 
-**Done on `v4` (steps 2–4):**
+**Done on `v4` (steps 2–4, committed in c029e0b):**
 - `tests/` with pytest (`python -m pytest`). MT5 is faked, logs go to a temp
   folder, config comes from `config.example.py`. CI workflow `tests.yml`
   runs on Windows. `requirements-dev.txt` adds pytest.
 - Demo-only guard, `src/safety.py` (D20).
 - Emergency stop, `src/control.py`; Start removed; Firebase rules STOP-only (D21).
 
-**Verified:** `pytest` (37 tests) passes locally on Python 3.14. Mutation
-check: breaking `is_demo` or the halt check makes tests fail.
-**Not verified:** the bot has not been run against MT5 or Firebase since these
-changes; the CI workflow has not run yet; the rules file is not deployed.
+**Done 2026-12-14 (steps 4b, 5, 6) — not committed yet:**
+- 4b: START from the app (`control.py`), every command in `logs/events.csv`,
+  rules file accepts `start`.
+- 5: `src/guardrails.py` replaces `risk.py`; spread re-checked in
+  `trade_executor.place_order` right before `order_send`; config defaults
+  0.5% risk, 3% daily, 10% drawdown, 6/h, 4 losses → 60 min, 1.5 pips, TP ≥ 4×.
+- 6: DeepSeek, `openai` and the LLM formatter removed; NEWS node (calendar
+  blackout, fails closed) after DETECT; `news` node in Firebase (calendar +
+  headlines by currency) every 5 min.
+- README, ARCHITECTURE, INSTALL updated; choices recorded as D29.
 
-**v4 build order** (from the 2026-12-11 audit, with the owner's answers):
+**Verified:** `pytest` (90 tests) passes locally on Python 3.14. Mutation
+check, 2026-12-14: 13 deliberate breaks (each guardrail, the spread checks at
+signal and at send, the news gate, unmapped and stale-calendar refusal, command
+ordering, undated START) each made a test fail. Earlier: breaking `is_demo` or
+the halt check makes tests fail.
+**Not verified:** the bot has not been run against MT5 or Firebase since these
+changes (no `news` or `guardrails` write has reached Firebase; the ForexFactory
+and Finnhub calls were not made in tests); the CI workflow has not run yet; the
+rules file is not deployed.
+
+**Owner notes from this session:** your `.env` may still have
+`DEEPSEEK_API_KEY`; nothing reads it now and it can go. `openai` is still
+installed in `.venv`; it is no longer in `requirements.txt`.
+
+**v4 build order** (from the 2026-12-11 audit; revised 2026-12-14 after the
+app designs in `brave-design-files/` and decisions D22–D28):
 1. ✅ Branch `v4`, push both branches.
 2. ✅ Tests.
 3. ✅ Demo-only guard.
-4. ✅ Emergency stop / control; fix restart-paused, latching loss limit,
-   no reconcile while paused; STOP-only rules. Owner deploys rules and runs
-   `--cleanup-firebase`.
-5. Guardrails (D16): risk 0.5%; daily loss 3% on a UTC day with the baseline
+4. ✅ Emergency stop / control (D21). Owner deploys rules and runs
+   `--cleanup-firebase`. **Partly superseded by D22**, see 4b.
+   **4b.** ✅ START from the app (D22): keep a manual stop separate from
+   guardrail halts; START clears only the manual stop. Log every STOP/START
+   with its time. The Firebase rules accept `start` again. Tests.
+5. ✅ Guardrails (D16): daily loss 3% on a UTC day with the baseline
    on disk; 6 trades/hour; 4 losses in a row → 60 min pause; spread cap
    1.5 pips re-checked at send; TP ≥ 4× spread; **overall drawdown 10% from
-   peak equity → halt the version** (persistent, like the emergency stop).
-6. News (D15): ForexFactory blackout gates, calendar failure → skip;
-   DeepSeek on a 15-min timer per pair, dashboard-only; remove the per-signal
-   ANALYSE call.
-7. Trade log + stats (D17): strategy_version column, session, spread at
-   signal and at send, signal/requested/fill price + slippage, ATRs, news
-   verdict + blackout state, commission (incl. opening deal) and swap,
-   trade number per version and per pair. Money stats after all costs: PF,
-   avg win/loss, max drawdown; R alongside. Publish to Firebase.
-   **7b.** Version fingerprint check (D18).
-8. Pairs (D14): measure average spread per major on the demo, propose the
-   3–4 lowest; fixed `SYMBOLS`; pruning off; stats kept.
-9. Clean-up: delete `scripts/recolor_logo.py`, fix the `pip-audit` CI job if
-   MetaTrader5 breaks it on Ubuntu, finish README/ARCHITECTURE/INSTALL,
-   publish the Firebase contract for the owner's app.
-10. Strategy: the **owner** defines the rules (no M5 layer by default, D19);
-    the agent codes them, sets a new `STRATEGY_VERSION`, freezes it.
-11. First demo run end to end, then hands off until 100 trades.
-12. App (owner only): remove everything listed in the audit (Signals screen,
-    AUTO/MANUAL, START, Frost settings, dead broker-credentials block).
+   peak equity → halt the version**. Daily loss and drawdown are guardrail
+   halts that START cannot clear. Risk per trade: 0.5% (D16) unless D28
+   changes it. **Blocked on:** the owner's answer to D28 (risk per trade) only
+   for that one value; the rest can be built.
+6. ✅ News (D24): remove DeepSeek, `openai`, `DEEPSEEK_API_KEY` and the
+   ANALYSE node; keep the calendar blackout (fails closed); refuse a pair
+   with no currency mapping (built, D29); publish the calendar and
+   currency-matched headlines for the News screen.
+   **6b.** LangGraph keep or replace (D28). Do this together with step 6,
+   once the owner answers.
+7. Exit manager (D23): ATR stop, fixed TP, time stop, close before
+   high-impact news, no weekend holding. Runs every cycle, also while
+   stopped (D22). `exit_reason` per trade. **Blocked on:** the owner's values
+   for the five rules.
+8. Trade log + stats (D17, D25): strategy_version, trade number per version
+   and per pair, session, spread at signal and at send, asked/fill price,
+   slippage (estimate), ATR, blackout state, exit_reason, commission on the
+   opening and closing deals, swap. Profit after costs = profit + commission +
+   swap; spread and slippage are estimates only. Stats: PF, PF without the best
+   trade, avg win/loss, max drawdown, R alongside. Test progress toward 100
+   trades and PF ≥ 1.30 (D27).
+   **8b.** Version fingerprint (D18), including the exit rule values (D23).
+9. Firebase contract for the designs: heartbeat; MT5/AutoTrading state;
+   live guardrail counters; bot, data-contract and strategy versions with the
+   fingerprint; per-trade detail; news; the Activity feed of blocked setups,
+   trades, STOP/START and guardrail events only (D26). Document it in README.
+10. Pairs (D14): measure average spread per major on the demo, propose the
+   3–4 lowest; fixed `SYMBOLS`; pruning off; stats kept. The spread
+   guardrail (1.5 pips, pip = 10 points on 5/3 digits) is meant for majors.
+11. Clean-up: delete `scripts/recolor_logo.py`, fix the `pip-audit` CI job if
+   MetaTrader5 breaks it on Ubuntu, finish README/ARCHITECTURE/INSTALL.
+12. Strategy: the **owner** defines the entry rules and exit values (no M5
+   layer by default, D19); the agent codes them, sets a new
+   `STRATEGY_VERSION`, freezes it.
+13. First demo run end to end, then hands off until 100 trades (D27).
+14. App (owner only): build from `brave-design-files/` against the step 9
+   contract.
+
+**Open owner questions:** exit rule values (D23); risk per trade, and
+LangGraph keep or replace (D28); whether PF without the best trade has its own
+pass threshold (D27).
 
 Leave `projects.md` in Drive alone until v4 runs (owner).
 

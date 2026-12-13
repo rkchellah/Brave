@@ -8,33 +8,38 @@ trade_executor.py.
 
 The bot trades every forex pair the account offers (SYMBOLS=ALL), evaluates
 each one on every closed M1 bar, and lets pair_stats.py disable pairs whose
-results don't hold up. The phone app only monitors; its one control is an
-emergency STOP (control.py).
+results don't hold up. The phone app monitors, and can STOP and START new
+trades (control.py, D22). START never clears a guardrail halt (guardrails.py).
 
 DEMO accounts only: the bot refuses to start, to evaluate and to send an
 order on any other account type (safety.py).
 
 Main loop:
-    every second   fast status (balance/equity/positions) for the app
+    every second   fast status (balance/equity/positions) for the app;
+                   guardrails track the day's start and the peak equity
     every 15 s     back-fill exits of closed trades → R multiple → pair stats
                    → disable failing pairs → publish pair_performance
-    each new M1    (2 s after the bar closes) run the graph on every open pair
-                   — skipped while HALTED or past the daily loss limit
+    each new M1    (2 s after the bar closes) guardrail status, then the graph
+                   on every open pair — skipped while STOPPED. A guardrail
+                   block does not skip it: setups are still detected and
+                   recorded as blocked (D26), RISK_CHECK refuses the trade.
+    every 5 min    news for the app: today's calendar, headlines by currency
     every 10 min   health check
     every hour     re-discover the universe (new symbols, trade-mode changes)
 
-A halt stops new trades only. Status, health and exit reconciliation keep
+A stop blocks new trades only. Status, health and exit reconciliation keep
 running so open positions are still tracked to their close.
 
 CLI:
     python src/bot.py                    run
-    python src/bot.py --halt             emergency stop from the terminal
-    python src/bot.py --resume           clear a halt (the app cannot resume)
+    python src/bot.py --halt             stop new trades (same as STOP in the app)
+    python src/bot.py --resume           start again (same as START in the app)
+    python src/bot.py --clear-drawdown-halt   lift this version's drawdown halt (PC only)
     python src/bot.py --pairs            per-pair performance table
     python src/bot.py --enable EURJPY    put a disabled pair back in play
     python src/bot.py --disable EURJPY   take a pair out by hand
     python src/bot.py --logout           forget the saved broker session
-    python src/bot.py --cleanup-firebase delete nodes the v3 app used (incl. mt5_config)
+    python src/bot.py --cleanup-firebase delete obsolete nodes (incl. v3's mt5_config)
 """
 
 import logging
@@ -52,7 +57,6 @@ from firebase_admin import credentials, db
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from config import (  # noqa: E402
-    DAILY_LOSS_LIMIT_PCT,
     FIREBASE_CREDENTIALS,
     FIREBASE_DATABASE_URL,
     LOG_DIR,
@@ -65,6 +69,7 @@ from config import (  # noqa: E402
     PRUNE_MIN_EXPECTANCY_R,
     PRUNE_MIN_PROFIT_FACTOR,
     PRUNE_MIN_TRADES,
+    RISK_PER_TRADE_PCT,
     SYMBOLS,
     USER_ID,
     ConfigError,
@@ -74,19 +79,21 @@ import control  # noqa: E402
 import credentials as mt5_credentials  # noqa: E402
 import news_fetcher  # noqa: E402
 import news_filter  # noqa: E402
-from graph import run_brave_graph  # noqa: E402
+from graph import STRATEGY_TAG, run_brave_graph  # noqa: E402
+from guardrails import HALT_CODES, Guardrails, clear_drawdown_halt, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook, _fb_key  # noqa: E402
-from risk import daily_loss_limit_hit, session_metrics  # noqa: E402
 from safety import LiveAccountError, account_mode, require_demo  # noqa: E402
 from strategy import Strategy  # noqa: E402
-from trade_logger import list_open_fills, log_evaluation, update_trade_outcome  # noqa: E402
+from trade_logger import list_open_fills, log_event, update_trade_outcome  # noqa: E402
 
 BOT_VERSION = "Brave v4.0"
 
 # Firebase nodes the v3 app used for trading from the phone. v4 never reads
 # them; --cleanup-firebase removes them (mt5_config held a plaintext password).
-OBSOLETE_FIREBASE_NODES = ("pending_signals", "brave_config", "bot_config", "mt5_config")
+# news_analysis held DeepSeek verdicts, removed in D24; `news` replaces it.
+OBSOLETE_FIREBASE_NODES = ("pending_signals", "brave_config", "bot_config", "mt5_config",
+                           "news_analysis")
 
 # ── Logging — rotating daily, keep 7 days ─────────────────────────────
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -124,6 +131,7 @@ class BraveBot:
     MT5_RETRY_ATTEMPTS     = 3
     RECONCILE_INTERVAL     = 15
     CONTROL_RELOAD         = 5      # seconds between re-reads of control.json (CLI --halt/--resume)
+    NEWS_PUBLISH_INTERVAL  = 300    # matches the Finnhub and calendar caches
 
     def __init__(self):
         # firebase_enabled MUST be set first — the Firebase listener thread
@@ -133,7 +141,8 @@ class BraveBot:
         # shutdown write must never be mistaken for the operator's intent.
         self.halted               = control.is_halted()
         self._control_checked_at  = time_module.time()
-        self._loss_limit_alerted  = None   # date the DAILY_LOSS_LIMIT alert was last sent
+        self._guard_code          = None   # last guardrail block seen, to alert on changes only
+        self._last_news_publish   = 0.0
         self.last_health_check    = datetime.now()
         self.last_market_check    = None
         self.last_universe_check  = 0.0
@@ -145,6 +154,7 @@ class BraveBot:
 
         self.news_filter = NewsFilter()
         self.pairs       = PairBook()
+        self.guardrails  = Guardrails(STRATEGY_TAG)
 
         log.info("=" * 60)
         log.info(f"INITIALIZING {BOT_VERSION} — strategy {Strategy.NAME} {Strategy.VERSION}")
@@ -288,7 +298,7 @@ class BraveBot:
             self.command_ref       = db.reference(f"{base}/commands")
             self.health_ref        = db.reference(f"{base}/health")
             self.alerts_ref        = db.reference(f"{base}/alerts")
-            self.news_analysis_ref = db.reference(f"{base}/news_analysis")
+            self.news_ref          = db.reference(f"{base}/news")
             self.market_status_ref = db.reference(f"{base}/market_status")
             self.pair_perf_ref     = db.reference(f"{base}/pair_performance")
             self.strategy_ref      = db.reference(f"{base}/strategy")
@@ -296,7 +306,7 @@ class BraveBot:
             self.status_ref.get()   # connection test — fails fast on a bad URL/key
 
             # The listener replays the current `commands` value on attach;
-            # control.handle_app_command ignores STOPs older than the last resume.
+            # control.handle_app_command ignores commands older than the last one handled.
             self.command_ref.listen(self._handle_command)
 
             self.strategy_ref.set({
@@ -309,7 +319,8 @@ class BraveBot:
                 "risk": {
                     "max_trades_per_symbol": MAX_TRADES,
                     "max_open_total":        MAX_OPEN_TOTAL,
-                    "daily_loss_limit_pct":  DAILY_LOSS_LIMIT_PCT,
+                    "risk_per_trade_pct":    RISK_PER_TRADE_PCT,
+                    **limits_dict(self.guardrails.limits),
                 },
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
@@ -325,18 +336,23 @@ class BraveBot:
             return False
 
     def _handle_command(self, event) -> None:
-        """Emergency STOP from the app — the only control it has. There is no START."""
+        """STOP / START from the app (D22). START clears only the manual stop."""
         try:
             outcome = control.handle_app_command(event.data)
             if outcome == "halted":
-                log.warning("EMERGENCY STOP from app — no new trades. "
-                            "Resume on this machine with: python src/bot.py --resume")
+                log.warning("STOP from app — no new trades. Open trades keep their stop and target.")
                 self._apply_control_state(force=True)
                 self._push_alert({"alert_type": "EMERGENCY_STOP", "symbol": "SYSTEM",
-                                  "error": "Emergency STOP from app — no new trades until resumed "
-                                           "on the MT5 machine."})
+                                  "error": "STOP from app — no new trades until START."})
+            elif outcome == "started":
+                self._apply_control_state(force=True)
+                still = self._guard_code if self._guard_code in HALT_CODES else None
+                msg = ("START from app — trading resumes at the next bar." if not still else
+                       f"START from app accepted, but the {still} guardrail still blocks new trades.")
+                log.warning(msg)
+                self._push_alert({"alert_type": "APP_START", "symbol": "SYSTEM", "error": msg})
             elif outcome == "ignored_stale":
-                log.info("App STOP command predates the last resume — ignored")
+                log.info("App command predates the last command handled — ignored")
         except Exception as e:
             log.error(f"Error handling command: {e}")
 
@@ -350,8 +366,8 @@ class BraveBot:
         halted = bool(state.get("halted"))
         if halted != self.halted or force:
             if halted != self.halted:
-                log.warning(f"HALTED — {state.get('reason', '')}" if halted
-                            else "Halt cleared — trading resumes at the next bar")
+                log.warning(f"STOPPED — {state.get('reason', '')}" if halted
+                            else "Stop cleared — trading resumes at the next bar")
             self.halted = halted
             self._update_status({
                 "is_running":  not halted,
@@ -390,15 +406,15 @@ class BraveBot:
         if unmapped:
             log.warning(
                 f"News filter has no currency mapping for {', '.join(unmapped)} — "
-                "these symbols will NOT be paused around high-impact events"
+                "these symbols will not trade"
             )
 
     def _discover_symbols(self) -> list[str]:
         """
         SYMBOLS=ALL → every symbol the broker prices as forex and allows full
         trading on. Otherwise the configured list, minus anything not tradable.
-        Each symbol is registered with the news filter and fetcher by its real
-        base/profit currencies, so broker suffixes and crosses are covered.
+        Each symbol is registered with the news filter by its real base/profit
+        currencies, so broker suffixes and crosses are covered.
         """
         forex_modes = {
             getattr(mt5, "SYMBOL_CALC_MODE_FOREX", 0),
@@ -422,7 +438,6 @@ class BraveBot:
                 continue  # Not in Market Watch and can't be added — no rates
             base, quote = info.currency_base, info.currency_profit
             news_filter.register_symbol(info.name, [base, quote])
-            news_fetcher.register_symbol(info.name, base, quote)
             universe.append(info.name)
         return sorted(universe)
 
@@ -555,9 +570,6 @@ class BraveBot:
         # LiveAccountError propagates out of run() and stops the process.
         require_demo(mt5.account_info())
 
-        if self._daily_loss_limit_hit():
-            return
-
         open_markets = self._open_markets()
         if not open_markets:
             self._update_status({"trading_active": False, "paused_reason": None})
@@ -568,27 +580,24 @@ class BraveBot:
             "max_trades":     MAX_TRADES,
             "max_open_total": MAX_OPEN_TOTAL,
         }
-        firebase_refs = {
-            "alerts_ref":        self.alerts_ref,
-            "news_analysis_ref": self.news_analysis_ref,
-        } if self.firebase_enabled else {}
+        firebase_refs = {"alerts_ref": self.alerts_ref} if self.firebase_enabled else {}
 
         self.pairs.reload()
         started = time_module.time()
-        signals = executed = news_paused = 0
+        signals = executed = blocked = 0
 
         for symbol in open_markets:
             try:
-                if not self.news_filter.is_safe_to_trade(symbol):
-                    news_paused += 1
-                    log_evaluation(symbol, {"stage": "news_pause"}, self.pairs.status(symbol))
-                    continue
                 result = run_brave_graph(symbol, config, firebase_refs,
-                                         pair_status=self.pairs.status(symbol))
+                                         pair_status=self.pairs.status(symbol),
+                                         news_filter=self.news_filter,
+                                         guardrails=self.guardrails)
                 if result.get("signal"):
                     signals += 1
-                if result.get("executed"):
-                    executed += 1
+                    if result.get("executed"):
+                        executed += 1
+                    elif not result.get("risk_ok"):
+                        blocked += 1
             except Exception as e:
                 log.error(f"[{symbol}] Error during evaluation: {e}")
                 traceback.print_exc()
@@ -596,7 +605,7 @@ class BraveBot:
         elapsed = time_module.time() - started
         log.info(
             f"Cycle: {len(open_markets)} pairs in {elapsed:.1f}s — {signals} signal(s), "
-            f"{executed} executed, {news_paused} paused for news"
+            f"{executed} executed, {blocked} blocked"
         )
         if elapsed > self.BAR_SECONDS * 0.5:
             log.warning("Cycle took over half a bar — entries are executing late; "
@@ -604,8 +613,7 @@ class BraveBot:
 
         account = mt5.account_info()
         self._update_status({
-            "trading_active":   True,
-            "paused_reason":    None,
+            "trading_active":   self._guard_code is None,
             "open_markets":     len(open_markets),
             "last_cycle_at":    datetime.now(timezone.utc).isoformat(),
             "last_cycle_secs":  round(elapsed, 2),
@@ -615,33 +623,42 @@ class BraveBot:
             "open_positions":   self._count_positions(),
         })
 
-    def _daily_loss_limit_hit(self) -> bool:
+    def _watch_guardrails(self) -> None:
         """
-        True while today's loss limit holds — checked every bar, never latched.
-
-        It used to set is_running=False, which only an app START could undo, so
-        the pause outlived its day. Now it is a gate: once the risk session
-        rolls to a new day the check passes again by itself.
+        Publish the guardrail counters and record changes in what blocks trading.
+        Runs every bar, stopped or not. The trade itself is refused in RISK_CHECK.
         """
         account = mt5.account_info()
         if account is None:
-            log.warning("No account info — skipping loss-limit check")
-            return False
+            return
+        status  = self.guardrails.status(account)
+        code    = status["blocked_code"]
+        if code != self._guard_code:
+            if code:
+                reason = status["blocked_reason"]
+                log.warning(f"GUARDRAIL {code}: {reason}")
+                log_event("guardrail", code, "bot", "triggered", reason)
+                self._push_alert({"alert_type": "GUARDRAIL", "symbol": "SYSTEM",
+                                  "code": code, "error": reason})
+            if self._guard_code:
+                log.info(f"Guardrail {self._guard_code} cleared")
+                log_event("guardrail", self._guard_code, "bot", "cleared")
+                if not code:
+                    self._push_alert({"alert_type": "GUARDRAIL_CLEARED", "symbol": "SYSTEM",
+                                      "code": self._guard_code})
+            self._guard_code = code
+        self._update_status({"guardrails": status, "paused_reason": code})
 
-        hit, reason = daily_loss_limit_hit(account, DAILY_LOSS_LIMIT_PCT)
-        if not hit:
-            return False
-
-        today = datetime.now(timezone.utc).date()
-        if self._loss_limit_alerted != today:
-            # Once per day, not once per bar
-            self._loss_limit_alerted = today
-            session_pnl, _ = session_metrics(account)
-            log.warning(f"{reason} — no new trades for the rest of the day")
-            self._update_status({"trading_active": False, "paused_reason": "DAILY_LOSS_LIMIT",
-                                 "pnl_at_pause": session_pnl})
-            self._push_alert({"alert_type": "DAILY_LOSS_LIMIT", "symbol": "SYSTEM", "error": reason})
-        return True
+    def _observe_equity(self) -> None:
+        """Every tick: day start and peak equity. A new drawdown halt is reported at once."""
+        try:
+            account = mt5.account_info()
+        except Exception:
+            return
+        if account is None:
+            return
+        if self.guardrails.observe(account):
+            self._watch_guardrails()
 
     # ═══════════════════════════════════════════════════════════════
     # CLOSED TRADES → PAIR PERFORMANCE
@@ -741,6 +758,36 @@ class BraveBot:
     # UTILITIES
     # ═══════════════════════════════════════════════════════════════
 
+    def _publish_news(self, force: bool = False) -> None:
+        """Today's high-impact events and headlines by currency, for the app (D24)."""
+        if not self.firebase_enabled:
+            return
+        now_ts = time_module.time()
+        if not force and now_ts - self._last_news_publish < self.NEWS_PUBLISH_INTERVAL:
+            return
+        self._last_news_publish = now_ts
+        try:
+            currencies = sorted({c for s in self.universe
+                                 for c in news_filter.SYMBOL_CURRENCIES.get(s.upper(), [])})
+            headlines, feed_ok = news_fetcher.headlines_by_currency(currencies)
+            self.news_ref.set({
+                "calendar": {
+                    "ok":            self.news_filter.calendar_ok,
+                    "events_today":  self.news_filter.high_impact_today(currencies),
+                    "next_blackout": self.news_filter.next_blackout(currencies),
+                    "pause_before_min": news_filter.PAUSE_BEFORE_MIN,
+                    "pause_after_min":  news_filter.PAUSE_AFTER_MIN,
+                },
+                "headlines": {
+                    "ok":          feed_ok,
+                    "source":      "Finnhub",
+                    "by_currency": headlines,
+                },
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception as e:
+            log.debug(f"Failed to publish news: {e}")
+
     def _update_fast_status(self) -> None:
         if not self.firebase_enabled:
             return
@@ -748,7 +795,9 @@ class BraveBot:
             account = mt5.account_info()
             if not account:
                 return
-            session_pnl, session_pct = session_metrics(account)
+            start = (self.guardrails.state.get("daily") or {}).get("start_equity")
+            session_pnl = (account.equity - start) if start else 0.0
+            session_pct = (session_pnl / start * 100) if start else 0.0
             self.status_ref.update({
                 "balance":         account.balance,
                 "equity":          account.equity,
@@ -803,6 +852,7 @@ class BraveBot:
         evaluation cycle — the one place new trades come from — is skipped.
         """
         self._apply_control_state()
+        self._observe_equity()
         self._update_fast_status()
         self._reconcile_closed_trades()
 
@@ -813,6 +863,8 @@ class BraveBot:
             if (datetime.now() - self.last_health_check).total_seconds() >= self.HEALTH_CHECK_INTERVAL:
                 self._health_check()
             self._refresh_universe()
+            self._publish_news()
+            self._watch_guardrails()
             if self.halted:
                 self._update_status({"trading_active": False})
             else:
@@ -833,11 +885,16 @@ class BraveBot:
                  f"active: {sum(self.pairs.is_active(s) for s in self.universe)}")
         log.info(f"Pruning: after {PRUNE_MIN_TRADES} trades if expectancy < {PRUNE_MIN_EXPECTANCY_R}R "
                  f"or PF < {PRUNE_MIN_PROFIT_FACTOR}")
-        log.info(f"Risk: {MAX_TRADES}/symbol, {MAX_OPEN_TOTAL} total, daily loss {DAILY_LOSS_LIMIT_PCT:.0%}")
+        lim = self.guardrails.limits
+        log.info(f"Risk: {RISK_PER_TRADE_PCT:.1%}/trade, {MAX_TRADES}/symbol, {MAX_OPEN_TOTAL} total")
+        log.info(f"Guardrails: daily loss {lim.daily_loss_pct:.0%}, drawdown {lim.max_drawdown_pct:.0%}, "
+                 f"{lim.max_trades_per_hour} trades/h, {lim.loss_streak_limit} losses → "
+                 f"{lim.loss_streak_pause_min} min pause, spread ≤ {lim.max_spread_pips} pips, "
+                 f"TP ≥ {lim.min_tp_spread_ratio:g}x spread")
         if self.halted:
             state = control.load()
-            log.warning(f"Starting HALTED ({state.get('reason', 'unknown reason')}) — monitoring only. "
-                        "Clear with: python src/bot.py --resume")
+            log.warning(f"Starting STOPPED ({state.get('reason', 'unknown reason')}) — monitoring only. "
+                        "START from the app, or: python src/bot.py --resume")
         log.info("=" * 60)
 
         self._update_status({"bot_version": BOT_VERSION, "bot_online": True})
@@ -874,20 +931,30 @@ class BraveBot:
 def _cli(argv: list[str]) -> bool:
     """Handle maintenance flags that don't need the bot running. True if handled."""
     if "--halt" in argv:
-        state = control.halt("emergency stop from terminal", control.SOURCE_TERMINAL)
-        print(f"HALTED — {state.get('reason')} (since {state.get('halted_at')}). "
+        state = control.terminal_halt()
+        print(f"STOPPED — {state.get('reason')} (since {state.get('halted_at')}). "
               "A running bot stops opening trades within a few seconds.")
         return True
 
     if "--resume" in argv:
         before = control.load()
-        control.resume()   # always stamps resumed_at, so it also pre-clears an old app STOP
+        control.terminal_resume()   # stamps last_command_at, so older app commands are ignored
         if before.get("halted"):
-            print(f"Resumed. Cleared halt: {before.get('reason')} "
+            print(f"Started. Cleared stop: {before.get('reason')} "
                   f"(by {before.get('source')}, since {before.get('halted_at')}).")
         else:
-            print("Was not halted.")
-        print("Earlier STOP commands from the app are now ignored; a new STOP halts again.")
+            print("Was not stopped.")
+        print("Guardrail halts are separate and unchanged (see --clear-drawdown-halt).")
+        return True
+
+    if "--clear-drawdown-halt" in argv:
+        cleared = clear_drawdown_halt(STRATEGY_TAG)
+        if cleared is None:
+            print(f"{STRATEGY_TAG} is not halted on drawdown.")
+        else:
+            log_event("guardrail", "DRAWDOWN_HALT", "terminal", "cleared", str(cleared))
+            print(f"Cleared drawdown halt for {STRATEGY_TAG}: {cleared.get('reason')}")
+            print("Peak equity restarts from the next equity reading.")
         return True
 
     if "--logout" in argv:

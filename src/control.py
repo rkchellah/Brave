@@ -1,21 +1,28 @@
 """
-control.py — the emergency stop. Persistent, one-way from the app.
-
-v4 has no human in the trading loop. The phone app's only control is STOP.
-Stopping must therefore be:
+control.py — the manual stop. STOP and START from the app (D22), or the terminal.
 
     * persistent   saved to logs/control.json, so a restart stays stopped
-    * one-way      the app can halt, never resume; resuming is a deliberate act
-                   on the MT5 machine: `python src/bot.py --resume`
-    * narrow       a halt blocks NEW trades only. Open positions keep their
+    * narrow       a stop blocks NEW trades only. Open positions keep their
                    SL/TP, and the bot keeps reconciling exits and reporting
-                   status, so the dashboard and the trade log stay correct.
+                   status (and, from step 7, running the exit rules).
+    * manual only  this file holds the operator's stop and nothing else. The
+                   guardrail halts (daily loss, drawdown) live in guardrails.py,
+                   so START here can never clear them.
 
-Firebase replays the last value of `commands` whenever the listener attaches,
-so the same STOP is delivered again at every startup. A command is acted on
-only if its timestamp is newer than the last resume — an old STOP cannot
-re-halt a bot the operator has resumed, while a STOP pressed while the bot
-was offline still takes effect when it starts.
+Ordering. Firebase keeps only the last `commands` value and replays it every
+time the listener attaches, so the same command arrives again at each start
+and after reconnects. A command is acted on only if its timestamp is newer
+than the last command handled from either side (`last_command_at`):
+
+    * a STOP replayed after the operator resumed on the PC does nothing
+    * a START replayed after a later --halt on the PC does nothing
+    * a STOP pressed while the bot was offline still takes effect at startup
+
+Known limit: app timestamps come from the phone's clock, terminal ones from
+the PC's. If the clocks disagree by more than the gap between a terminal
+action and an app command, the app command can be ignored as stale.
+
+Every command, acted on or ignored, is written to logs/events.csv.
 """
 
 from __future__ import annotations
@@ -28,12 +35,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import LOG_DIR
+from trade_logger import log_event
 
 log = logging.getLogger(__name__)
 
 CONTROL_PATH = Path(LOG_DIR) / "control.json"
 
-# Who can halt. Only the terminal can resume.
 SOURCE_APP      = "app"
 SOURCE_TERMINAL = "terminal"
 
@@ -56,7 +63,7 @@ def _parse_ts(value) -> datetime | None:
 
 
 def load(path: Path | None = None) -> dict:
-    """Current control state. A missing file means: not halted."""
+    """Current control state. A missing file means: not stopped."""
     path = path or CONTROL_PATH
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -75,62 +82,116 @@ def is_halted(path: Path | None = None) -> bool:
     return bool(load(path).get("halted"))
 
 
-def halt(reason: str, source: str, path: Path | None = None) -> dict:
-    """Halt new trades. Idempotent: an existing halt keeps its original reason/time."""
-    path = path or CONTROL_PATH
+def _last_command_at(state: dict) -> datetime | None:
+    # Files written before D22 only have resumed_at
+    return _parse_ts(state.get("last_command_at")) or _parse_ts(state.get("resumed_at"))
+
+
+def halt(reason: str, source: str, path: Path | None = None,
+         issued_at: str | None = None) -> dict:
+    """Stop new trades. An existing stop keeps its original reason and time."""
+    path  = path or CONTROL_PATH
     state = load(path)
+    stamp = issued_at or _now()
     if state.get("halted"):
+        if source == SOURCE_TERMINAL or issued_at:
+            _save({**state, "last_command_at": stamp}, path)
         return state
-    state = {**state, "halted": True, "reason": reason, "source": source, "halted_at": _now()}
+    state = {**state, "halted": True, "reason": reason, "source": source,
+             "halted_at": _now(), "last_command_at": stamp}
     _save(state, path)
-    log.warning(f"control: HALTED by {source} — {reason}")
+    log.warning(f"control: STOPPED by {source} — {reason}")
     return state
 
 
-def resume(path: Path | None = None) -> dict:
-    """Clear a halt. Terminal-only; also marks every earlier app command as handled."""
-    path = path or CONTROL_PATH
-    state = {"halted": False, "resumed_at": _now(), "last_halt": {
-        k: v for k, v in load(path).items() if k in ("reason", "source", "halted_at")
-    }}
+def resume(source: str = SOURCE_TERMINAL, path: Path | None = None,
+           issued_at: str | None = None) -> dict:
+    """Clear the manual stop. Guardrail halts are not touched (they live elsewhere)."""
+    path   = path or CONTROL_PATH
+    before = load(path)
+    state  = {
+        "halted":          False,
+        "resumed_at":      _now(),
+        "resumed_by":      source,
+        "last_command_at": issued_at or _now(),
+        "last_halt":       {k: v for k, v in before.items() if k in ("reason", "source", "halted_at")}
+                           if before.get("halted") else before.get("last_halt", {}),
+    }
     _save(state, path)
-    log.info("control: resumed from terminal")
+    log.info(f"control: started by {source}")
+    return state
+
+
+def terminal_halt(path: Path | None = None) -> dict:
+    state = halt("stop from terminal", SOURCE_TERMINAL, path)
+    log_event("control", "stop", SOURCE_TERMINAL, "halted")
+    return state
+
+
+def terminal_resume(path: Path | None = None) -> dict:
+    before = load(path)
+    state  = resume(SOURCE_TERMINAL, path)
+    log_event("control", "start", SOURCE_TERMINAL,
+              "resumed" if before.get("halted") else "was not stopped")
     return state
 
 
 def handle_app_command(command, path: Path | None = None) -> str:
     """
-    Apply a `commands` value written by the app.
+    Apply a `commands` value written by the app: {"action": "stop"|"start",
+    "timestamp": <ISO>}.
 
-    Returns what happened: "halted", "ignored_stale", "ignored_unknown",
-    "ignored_invalid". Only {"action": "stop", "timestamp": <ISO>} halts.
+    Returns "halted", "started", "already_halted", "already_running",
+    "ignored_stale", "ignored_unknown" or "ignored_invalid".
     """
+    outcome, action, ts = _decide(command, path)
+    log_event("control", action or "?", SOURCE_APP, outcome,
+              issued_at=ts if isinstance(ts, str) else "")
+    return outcome
+
+
+def _decide(command, path: Path | None) -> tuple[str, str, object]:
     if not isinstance(command, dict):
-        return "ignored_invalid"
+        return "ignored_invalid", "", None
     action = str(command.get("action", "")).strip().lower()
-    if action != "stop":
+    ts     = command.get("timestamp")
+    if action not in ("stop", "start"):
         if action:
-            log.warning(f"control: app command '{action}' ignored — the app can only STOP")
-        return "ignored_unknown"
+            log.warning(f"control: unknown app command '{action}' ignored")
+        return "ignored_unknown", action, ts
 
-    issued  = _parse_ts(command.get("timestamp"))
-    resumed = _parse_ts(load(path).get("resumed_at"))
+    state  = load(path)
+    issued = _parse_ts(ts)
+    last   = _last_command_at(state)
+
     if issued is None:
-        if resumed is not None:
+        if action == "start":
+            # Starting is never done on a command we cannot order
+            log.error("control: START without a readable timestamp — ignored")
+            return "ignored_invalid", action, ts
+        if last is not None:
             # Undatable and replayed on every start: halting on it would undo
-            # every --resume. Firebase rules require a string timestamp, so
-            # this only happens with a malformed write.
-            log.error("control: STOP without a readable timestamp, received after a resume — "
-                      "ignored; press STOP in the app again to halt")
-            return "ignored_stale"
-        # Never resumed: a STOP we cannot date is still a STOP. Halting wrongly
-        # is recoverable (--resume); trading wrongly is not.
-        log.warning("control: STOP without a readable timestamp — halting anyway")
-    elif resumed is not None and issued <= resumed:
-        return "ignored_stale"
+            # every later START. Firebase rules require a string timestamp.
+            log.error("control: STOP without a readable timestamp, after an earlier command — "
+                      "ignored; press STOP in the app again")
+            return "ignored_stale", action, ts
+        # Never commanded before: a STOP we cannot date is still a STOP.
+        # Stopping wrongly is recoverable; trading wrongly is not.
+        log.warning("control: STOP without a readable timestamp — stopping anyway")
+        halt("STOP from app", SOURCE_APP, path)
+        return "halted", action, ts
 
-    halt("emergency STOP from app", SOURCE_APP, path)
-    return "halted"
+    if last is not None and issued <= last:
+        return "ignored_stale", action, ts
+
+    if action == "stop":
+        was = bool(state.get("halted"))
+        halt("STOP from app", SOURCE_APP, path, issued_at=issued.isoformat())
+        return ("already_halted" if was else "halted"), action, ts
+
+    was = bool(state.get("halted"))
+    resume(SOURCE_APP, path, issued_at=issued.isoformat())
+    return ("started" if was else "already_running"), action, ts
 
 
 def _save(state: dict, path: Path) -> None:

@@ -55,6 +55,15 @@ def test_order_sent_on_demo_account(mt5, market):
     assert market[0]["sl"] == 1.098 and market[0]["tp"] == 1.103
 
 
+def test_order_refused_when_spread_widens_at_send(mt5, market):
+    mt5.account_info = lambda: make_account(mode=0)
+    mt5.symbol_info_tick = lambda symbol: SimpleNamespace(bid=1.09980, ask=1.10000)   # 2.0 pips
+    result = trade_executor.place_order("EURUSD", SIGNAL, {})
+    assert result["ok"] is False
+    assert "At send" in result["error"]
+    assert market == [], "order_send must not be called"
+
+
 def test_lot_sizing_eurusd(monkeypatch):
     # 20-pip stop, $1 per tick per lot → $200 loss per lot; 1% of $10,000 = $100 → 0.50 lot
     monkeypatch.setattr(trade_executor, "LOT_SIZE", 100.0)

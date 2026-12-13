@@ -6,10 +6,12 @@ log_evaluation()  → logs/evaluations/eval_YYYY-MM-DD.csv  every strategy evalu
                                                           the stage it stopped at and
                                                           every feature computed
 log_signal()      → logs/trade_log.csv                    every signal that left DETECT:
-                                                          news verdict, risk result,
+                                                          news blackout state, risk result,
                                                           ticket, and — once closed —
                                                           exit, P&L and R multiple
 log_execution()   → logs/trades/trades_YYYY-MM-DD.csv     broker fills, per day
+log_event()       → logs/events.csv                       STOP/START commands and guardrail
+                                                          halts/pauses, with their time
 
 `signal_id` joins trade_log rows to the evaluation row that produced them, so
 the features at entry can be compared against the R the trade returned:
@@ -43,6 +45,7 @@ LOG_DIR      = Path(_LOG_DIR)
 LOG_PATH     = LOG_DIR / "trade_log.csv"
 EVAL_DIR     = LOG_DIR / "evaluations"
 TRADES_DIR   = LOG_DIR / "trades"
+EVENTS_PATH  = LOG_DIR / "events.csv"
 
 COLUMNS = [
     "timestamp",
@@ -55,7 +58,7 @@ COLUMNS = [
     "tp",
     "rr",
     "lot",
-    "news_verdict",
+    "news_blackout",     # CLEAR | BLACKOUT | CALENDAR_DOWN | UNMAPPED
     "news_reason",
     "risk_check_result",
     "outcome",
@@ -91,6 +94,16 @@ EXECUTION_COLUMNS = [
     "ticket",
     "account_balance",
     "account_equity",
+]
+
+EVENT_COLUMNS = [
+    "timestamp",
+    "kind",        # control | guardrail
+    "action",      # stop/start, or the guardrail code
+    "source",      # app | terminal | bot
+    "outcome",     # what happened: halted, started, ignored_stale, triggered, cleared ...
+    "issued_at",   # the command's own timestamp, for app commands
+    "detail",
 ]
 
 _checked_headers: set[Path] = set()
@@ -137,6 +150,20 @@ def log_execution(symbol: str, signal: dict, lot: float, ticket: int,
         "account_balance": getattr(account, "balance", None),
         "account_equity":  getattr(account, "equity", None),
     }, label="execution log")
+
+
+def log_event(kind: str, action: str, source: str, outcome: str,
+              detail: str = "", issued_at: str = "") -> None:
+    """Append a control or guardrail event to logs/events.csv. Never raises."""
+    _append_row(EVENTS_PATH, EVENT_COLUMNS, {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "kind":      kind,
+        "action":    action,
+        "source":    source,
+        "outcome":   outcome,
+        "issued_at": issued_at,
+        "detail":    detail,
+    }, label="event log")
 
 
 def r_multiple(direction: str, entry, sl, exit_price) -> float | None:
@@ -208,6 +235,17 @@ def list_open_fills() -> list[dict]:
         if str(row.get("mt5_ticket", "")).strip() not in ("", "0", "None")
         and not str(row.get("exit_price", "")).strip()
     ]
+
+
+def trade_log_rows() -> list[dict] | None:
+    """
+    All trade_log rows: [] when there is no log yet, None when it exists but
+    cannot be read. Guardrails need the difference — an unreadable log must
+    block trading, an empty one must not.
+    """
+    if not LOG_PATH.exists():
+        return []
+    return _read_rows(LOG_PATH)
 
 
 def closed_trades() -> list[dict]:

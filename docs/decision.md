@@ -173,3 +173,116 @@ shutdown, because it read its own `is_running=False` back from Firebase;
 (2) the daily loss limit latched until an app START — it is now a per-bar gate
 that lifts by itself (UTC day and on-disk baseline come in step 5);
 (3) exits were not reconciled while paused.
+
+## 2026-12-14
+
+Answers given after reviewing the app designs in `brave-design-files/`. Where
+they conflict with D5, D15 or D21, these win.
+
+### D22 — App controls are STOP and START (Owner) — supersedes D21 in part
+**Decision:** the app can send STOP and START. START cannot clear a guardrail
+halt (the daily loss limit or the 10% drawdown halt); those lift only by their
+own rule or from the bot PC. Every STOP and START is logged with its time and
+shown in Activity. While the bot is stopped, the exit rules (D23) keep managing
+open trades; only new entries stop.
+**Kept from D21:** a halt survives restarts; a command replayed by Firebase on
+startup is acted on only if it is newer than the last one handled.
+**Changes needed:** `src/control.py` keeps the manual stop apart from guardrail
+halts; the Firebase rules accept `{action: "start"}` again; `--resume` on the PC
+stays. **Status:** built 2026-12-14 (step 4b); the Firebase rules file accepts
+`start`, **not deployed**.
+
+### D23 — Exit rules in code, part of the strategy fingerprint (Owner)
+**Decision:** five exit rules, all in code:
+1. stop-loss sized from ATR
+2. fixed take-profit
+3. time stop
+4. close open trades before high-impact news
+5. no holding over the weekend
+
+Their values are part of the strategy fingerprint (D18), so changing one needs
+a new `STRATEGY_VERSION`. Every closed trade logs an `exit_reason` (take-profit,
+stop-loss, time stop, news exit, weekend exit, manual or unknown).
+**Open:** the values (ATR multiple for the stop, the TP, the time-stop length,
+how many minutes before news, the Friday close time). The owner's answer was a
+blank template. Per D19 these are the owner's; the agent will not pick them.
+The app design shows 10 minutes before news; that is a mockup, not a decision.
+**Status:** not built.
+
+### D24 — No AI in v1 (Owner) — supersedes D5 and D15 in part
+**Decision:** remove DeepSeek entirely: the ANALYSE call in `graph.py`, the
+`openai` dependency, `DEEPSEEK_API_KEY`, and `format_headlines_for_llm` in
+`news_fetcher.py`. News is the ForexFactory calendar (the blackout gate, which
+fails closed, stays as in D15) plus Finnhub headlines matched to each currency
+by keywords and published for the app's News screen. Headlines never gate a
+trade. **Status:** built 2026-12-14 (step 6). LangGraph stays until D28 is
+answered.
+
+### D25 — How costs are counted (Owner) — refines D17
+**Decision:** profit after costs = MT5 deal profit + commission (opening and
+closing deals) + swap. Spread and slippage are already in the fill price. They
+are published as estimates only and are never subtracted a second time. Swap is
+added to each trade's detail data. **Status:** not built (step 7).
+
+### D26 — Activity feed: blocked setups only (Owner)
+**Decision:** Activity publishes a setup only if it was detected and then
+blocked, together with the reason (spread cap, news blackout, guardrail, risk
+check and so on). Bars where no setup formed are not published; they stay in
+the local CSV evaluation logs. Activity also shows trade opens and closes,
+STOP/START (D22) and guardrail events. **Status:** not built.
+
+### D27 — Test rules per strategy version (Owner, from brave-plan.md)
+**Decision:**
+- Each version is judged on 100 closed trades.
+- It passes at profit factor ≥ 1.30 after costs (D25).
+- Profit factor without the best trade is also checked, so that one outlier
+  cannot carry the result.
+
+**Source:** the owner states these come from `brave-plan.md`; the agent has not
+re-read that file to confirm them.
+**Open:** whether profit factor without the best trade has its own pass
+threshold, or is only reported.
+
+### D28 — Open: risk per trade and LangGraph (Owner to answer)
+The owner's answer was a blank template for both.
+- **Risk per trade:** 0.5% or 1%. D16 (0.5%) stands until answered.
+- **LangGraph:** keep or replace. With ANALYSE removed (D24), the graph is
+  DETECT → RISK_CHECK → EXECUTE in a straight line, so it no longer needs a
+  graph library. This is the agent's observation, not a decision.
+
+### D16 status — built 2026-12-14 (step 5)
+`src/guardrails.py` (replaces `risk.py`), state in `logs/guardrails.json`.
+Risk per trade defaults to 0.5% until D28 is answered.
+
+### D29 — Implementation choices in steps 4b, 5 and 6 (Agent)
+Made within D16, D22 and D24; each can be overruled.
+- **Guardrails block in RISK_CHECK, not before DETECT.** The strategy keeps
+  evaluating while a guardrail holds, so a blocked setup is recorded with its
+  reason (D26). The same goes for the news blackout, which moved from before
+  DETECT to a NEWS node after it. The evaluation stage `news_pause` is no
+  longer written.
+- **Daily baseline** = the first equity reading of the UTC day, saved to disk.
+  If the bot is offline at 00:00 UTC, it is the first reading after it starts,
+  so losses before that are not counted.
+- **Trades per hour** is a rolling 60 minutes of filled trades (all versions).
+- **Loss streak** counts closed trades of the current version only; a trade
+  with P&L ≥ 0 ends it. The pause runs 60 minutes from the last loss; the count
+  restarts after it.
+- **Drawdown halt** is per version and is measured on equity (open trades
+  included), with the peak tracked every second. Besides a new version, it can
+  be lifted on the PC with `--clear-drawdown-halt`, which restarts the peak.
+- **Spread:** a pip is 10 points on 5- and 3-digit quotes, 1 point otherwise.
+  The TP distance is measured from the entry side of the quote (ask for BUY,
+  bid for SELL).
+- **Fail closed:** an unreadable `guardrails.json` or `trade_log.csv`, a
+  calendar older than 2 hours (a failed refresh across the weekly rollover
+  would otherwise keep last week's events), and a pair with no currency mapping
+  all block new trades.
+- **STOP/START ordering:** a command acts only if its timestamp is newer than
+  the last command handled from either the app or the terminal. Known limit:
+  app and PC clocks can differ. Every command is logged in `logs/events.csv`.
+- **Headlines** match currency keywords as whole words; short all-capital
+  codes (EUR, MAS…) must match in capitals.
+- **trade_log.csv:** the column `news_verdict` became `news_blackout`. On the
+  first write, an existing log is archived (`trade_log_archive_<time>.csv`)
+  and a new one started; open trades in the old file are not reconciled.
