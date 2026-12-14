@@ -2,25 +2,27 @@
   "expo": {
     "name": "Brave",
     "slug": "brave-app",
-    "version": "1.0.0",
+    "version": "4.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "icon": "./assets/icon.png",
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#0B0E14"
+      "backgroundColor": "#272A2B"
     },
     "android": {
       "newArchEnabled": false,
       "package": "com.rkchellah.braveapp",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#0B0E14"
-      }
+        "backgroundColor": "#272A2B"
+      },
+      "versionCode": 4
     },
     "web": {
-      "favicon": "./assets/favicon.png"
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
     },
     "plugins": [
       [
@@ -29,10 +31,10 @@
           "image": "./assets/splash-icon.png",
           "imageWidth": 200,
           "resizeMode": "contain",
-          "backgroundColor": "#0B0E14",
+          "backgroundColor": "#272A2B",
           "dark": {
             "image": "./assets/splash-icon.png",
-            "backgroundColor": "#0B0E14"
+            "backgroundColor": "#272A2B"
           }
         }
       ]
