@@ -315,9 +315,14 @@ an ATR stop combines with the entry rules are part of the owner's strategy
    which `pnl` lacks until step 8.
 2. **Daily baseline:** if the bot was offline at 00:00 UTC, rebuild that day's
    starting equity from MT5 deal history rather than using the equity at
-   startup. **Status:** not built.
+   startup. **Status:** built 2026-12-14 (`guardrails.rebuild_day_start`,
+   `day_start_from_mt5`). Agent choice: positions open across 00:00 had
+   floating P/L that deal history can't give, so the baseline is the 00:00
+   balance and `guardrails.json` → `daily.source` names how many positions it
+   leaves out. Unreadable history → first reading, also named in `source`.
 3. **Drawdown halt:** remove `--clear-drawdown-halt`. A drawdown halt ends the
-   version; only a new `STRATEGY_VERSION` clears it. **Status:** not built.
+   version; only a new `STRATEGY_VERSION` clears it. **Status:** built
+   2026-12-14 (flag and function removed).
 
 ### D10 — withdrawn (Owner)
 The agent may now edit `brave-app/`. The new app is built from

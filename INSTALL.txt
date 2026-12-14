@@ -198,7 +198,6 @@ Useful commands:
 & ".\.venv\Scripts\python.exe" src/bot.py --pairs          # per-pair performance
 & ".\.venv\Scripts\python.exe" src/bot.py --halt           # stop new trades
 & ".\.venv\Scripts\python.exe" src/bot.py --resume         # start again
-& ".\.venv\Scripts\python.exe" src/bot.py --clear-drawdown-halt   # PC only
 & ".\.venv\Scripts\python.exe" src/bot.py --enable EURJPY   # re-enable a pruned pair
 ```
 

@@ -108,7 +108,6 @@ The app has two controls: **STOP** and **START** (D22). The terminal has the sam
 ```powershell
 python src/bot.py --halt                  # stop new trades
 python src/bot.py --resume                # start again
-python src/bot.py --clear-drawdown-halt   # lift this version's drawdown halt (PC only)
 ```
 
 ### Guardrails (D16)
@@ -118,7 +117,7 @@ Kept in `logs/guardrails.json`, separate from the manual stop. A guardrail does 
 | Guardrail | Rule | Lifts |
 |---|---|---|
 | Daily loss | Equity 3% below the UTC day's starting equity (saved to disk) | At 00:00 UTC |
-| Drawdown | Equity 10% below this strategy version's peak equity | Only with a new `STRATEGY_VERSION` or `--clear-drawdown-halt` on the PC |
+| Drawdown | Equity 10% below this strategy version's peak equity | Only with a new `STRATEGY_VERSION` (the halt ends the version, D29) |
 | Loss streak | 4 losing trades in a row (this version) | 60 minutes after the last loss; the count then restarts |
 | Trades per hour | 6 filled trades in the last rolling 60 minutes | When the oldest leaves the window |
 | Spread | Spread ≤ 1.5 pips, and TP distance ≥ 4× the spread | Checked per setup, at signal and at send |

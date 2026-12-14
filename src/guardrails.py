@@ -6,8 +6,8 @@ guardrails.py — the owner's account-level limits (D16). Replaces risk.py.
                     The baseline is saved, so a restart cannot reset it.
     drawdown        equity down MAX_DRAWDOWN_PCT from the strategy version's
                     peak equity → that version is HALTED. Persistent. Only a
-                    new STRATEGY_VERSION or `bot.py --clear-drawdown-halt`
-                    (on the PC) lifts it. START from the app does not (D22).
+                    new STRATEGY_VERSION lifts it (D29): a drawdown halt ends
+                    the version. START from the app does not (D22).
     loss streak     LOSS_STREAK_LIMIT losing trades in a row (this version)
                     → no new trades for LOSS_STREAK_PAUSE_MIN minutes from the
                     last loss. The count starts again after each pause.
@@ -21,9 +21,16 @@ State lives in logs/guardrails.json, apart from control.json: the manual
 STOP/START never touches it. An unreadable state file or trade log blocks
 new trades (fail closed) until the operator looks at it.
 
-Agent choices within D16, open to the owner: the daily baseline is the first
-equity reading of the UTC day (if the bot is offline at 00:00 UTC, the first
-reading after it starts); "in a row" ends at any trade with P&L >= 0; the
+Daily baseline (D29.2): the equity at 00:00 UTC. When the bot's first reading
+of the day comes later than DAY_START_GRACE after midnight (it was offline at
+00:00), the baseline is rebuilt from MT5 deal history: balance now minus every
+deal booked since 00:00 (profit + commission + swap + fee) = the balance at
+00:00. Agent choice: positions open across 00:00 had floating P/L that deal
+history cannot give, so the rebuilt baseline is that balance and the saved
+`source` says how many positions it leaves out. If the history can't be read,
+the first reading is used and `source` says so.
+
+Agent choices within D16, open to the owner: "in a row" ends at any trade with P&L >= 0; the
 hourly window is rolling, not the clock hour; pips are 10 points on 5- and
 3-digit quotes, 1 point otherwise.
 """
@@ -37,7 +44,7 @@ import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from config import (
     DAILY_LOSS_LIMIT_PCT,
@@ -110,14 +117,54 @@ def _float(value) -> float | None:
         return None
 
 
+DAY_START_GRACE = timedelta(minutes=2)
+
+
+def rebuild_day_start(balance_now: float, deals_since_midnight: Iterable,
+                      positions_open_at_midnight: int) -> tuple[float, str]:
+    """
+    The account balance at 00:00 UTC from today's deals (D29.2). Every deal,
+    including deposits and withdrawals, moved the balance by
+    profit + commission + swap + fee. Pure function.
+    """
+    moved = 0.0
+    for d in deals_since_midnight:
+        moved += sum(float(getattr(d, k, 0.0) or 0.0) for k in ("profit", "commission", "swap", "fee"))
+    balance = float(balance_now) - moved
+    source = "deal_history"
+    if positions_open_at_midnight:
+        source += (f" (balance at 00:00; floating P/L of {positions_open_at_midnight} "
+                   "position(s) open at 00:00 not included)")
+    return balance, source
+
+
+def day_start_from_mt5(midnight: datetime, now: datetime) -> tuple[float, str] | None:
+    """Read today's deals and open positions from MT5 and rebuild the 00:00 balance."""
+    import MetaTrader5 as mt5   # local: guardrails' pure logic stays importable without MT5
+    account = mt5.account_info()
+    deals = mt5.history_deals_get(midnight, now + timedelta(minutes=1))
+    if account is None or deals is None:
+        return None
+    deals = [d for d in deals if datetime.fromtimestamp(d.time, timezone.utc) >= midnight]
+    opened_today = {d.position_id for d in deals if d.entry == mt5.DEAL_ENTRY_IN}
+    crossing = {d.position_id for d in deals
+                if d.entry != mt5.DEAL_ENTRY_IN and d.position_id and d.position_id not in opened_today}
+    for p in mt5.positions_get() or ():
+        if datetime.fromtimestamp(p.time, timezone.utc) < midnight:
+            crossing.add(p.ticket)
+    return rebuild_day_start(account.balance, deals, len(crossing))
+
+
 class Guardrails:
     def __init__(self, strategy_tag: str, limits: Limits | None = None,
                  path: Path | None = None,
-                 trade_rows: Callable[[], list[dict] | None] = trade_log_rows):
+                 trade_rows: Callable[[], list[dict] | None] = trade_log_rows,
+                 day_start: Callable[[datetime, datetime], tuple[float, str] | None] | None = None):
         self.tag        = strategy_tag
         self.limits     = limits or Limits()
         self.path       = path or STATE_PATH
         self.trade_rows = trade_rows
+        self.day_start  = day_start     # rebuilds a missed 00:00 baseline (bot passes day_start_from_mt5)
         self.state, self.unreadable = self._load()
 
     # ── Persistence ───────────────────────────────────────────────────
@@ -169,8 +216,22 @@ class Guardrails:
         today = now.date().isoformat()
         daily = self.state.get("daily") or {}
         if daily.get("date") != today or not daily.get("start_equity"):
-            self.state["daily"] = {"date": today, "start_equity": equity, "set_at": now.isoformat()}
-            log.info(f"guardrails: UTC day {today} starts at equity {equity:.2f}")
+            start, source = equity, "first reading of the day"
+            midnight = datetime.combine(now.date(), datetime.min.time(), timezone.utc)
+            if now - midnight > DAY_START_GRACE:
+                rebuilt = None
+                if self.day_start is not None:
+                    try:
+                        rebuilt = self.day_start(midnight, now)
+                    except Exception as e:
+                        log.error(f"guardrails: deal history unreadable ({e})")
+                if rebuilt is not None:
+                    start, source = rebuilt
+                else:
+                    source = "first reading after start (deal history unavailable)"
+            self.state["daily"] = {"date": today, "start_equity": start, "set_at": now.isoformat(),
+                                   "source": source}
+            log.info(f"guardrails: UTC day {today} starts at {start:.2f} ({source})")
             changed = True
 
         v = self._version()
@@ -319,23 +380,6 @@ class Guardrails:
             if t is not None and start < t <= now:
                 times.append(t)
         return times
-
-
-def clear_drawdown_halt(strategy_tag: str, path: Path | None = None) -> dict | None:
-    """
-    PC-only (D22): lift a version's drawdown halt and restart its peak from the
-    next equity reading. Returns the cleared halt, or None if there was none.
-    """
-    g = Guardrails(strategy_tag, path=path, trade_rows=lambda: [])
-    if g.unreadable:
-        raise RuntimeError(f"{g.path} is unreadable — fix or remove it by hand")
-    v = g._version()
-    if not v.get("halted"):
-        return None
-    cleared = {k: v.get(k) for k in ("reason", "halted_at", "peak_equity")}
-    g.state["versions"][strategy_tag] = {"cleared_at": _utcnow().isoformat(), "last_halt": cleared}
-    g._save()
-    return cleared
 
 
 # ── Spread ────────────────────────────────────────────────────────────

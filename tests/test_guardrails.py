@@ -83,15 +83,79 @@ def test_drawdown_halt_is_per_version(guards):
     assert guards.check(acct(800), T0 + timedelta(days=1)).code == g.DRAWDOWN_HALT
 
 
-def test_clear_drawdown_halt_restarts_peak(guards, rows):
-    guards.observe(acct(1000), T0)
-    guards.observe(acct(850), T0)
-    cleared = g.clear_drawdown_halt(TAG, path=guards.path)
-    assert cleared and cleared["peak_equity"] == 1000
-    fresh = reopen(guards, rows)
-    assert fresh.check(acct(850), T0 + timedelta(days=1)).ok
-    assert fresh.state["versions"][TAG]["peak_equity"] == 850
-    assert g.clear_drawdown_halt(TAG, path=guards.path) is None
+def test_no_command_clears_a_drawdown_halt():
+    # D29.3: a drawdown halt ends the version; there is no clear function or CLI flag.
+    import bot
+    assert not hasattr(g, "clear_drawdown_halt")
+    assert "--clear-drawdown-halt" not in (bot.__doc__ or "")
+
+
+# ── Daily baseline rebuilt from deal history (D29.2) ───────────────────
+def deal(profit=0.0, commission=0.0, swap=0.0, fee=0.0):
+    return SimpleNamespace(profit=profit, commission=commission, swap=swap, fee=fee)
+
+
+def test_rebuild_day_start_subtracts_todays_deals():
+    deals = [deal(profit=-12.0, commission=-0.07), deal(profit=5.0, commission=-0.07, swap=-0.02)]
+    balance, source = g.rebuild_day_start(993.0, deals, 0)
+    assert balance == pytest.approx(993.0 + 12.0 + 0.07 - 5.0 + 0.07 + 0.02)
+    assert source == "deal_history"
+
+
+def test_rebuild_day_start_counts_deposits_and_flags_open_positions():
+    balance, source = g.rebuild_day_start(1500.0, [deal(profit=500.0)], 2)
+    assert balance == pytest.approx(1000.0)
+    assert "2 position(s) open at 00:00" in source
+
+
+def test_offline_at_midnight_uses_rebuilt_baseline(tmp_path):
+    calls = []
+
+    def history(midnight, now):
+        calls.append((midnight, now))
+        return 1050.0, "deal_history"
+
+    guards = g.Guardrails(TAG, path=tmp_path / "gr.json", trade_rows=lambda: [], day_start=history)
+    verdict = guards.check(acct(1018), T0)          # first reading at 10:00, equity 1018
+    daily = guards.state["daily"]
+    assert calls and calls[0][0] == datetime(2026, 12, 14, tzinfo=timezone.utc)
+    assert daily["start_equity"] == 1050.0 and daily["source"] == "deal_history"
+    assert verdict.code == g.DAILY_LOSS             # (1050 - 1018) / 1050 = 3.05% >= 3%
+
+
+def test_reading_at_midnight_does_not_rebuild(tmp_path):
+    def history(midnight, now):
+        raise AssertionError("must not be called inside the grace period")
+
+    guards = g.Guardrails(TAG, path=tmp_path / "gr.json", trade_rows=lambda: [], day_start=history)
+    guards.observe(acct(1000), datetime(2026, 12, 14, 0, 0, 30, tzinfo=timezone.utc))
+    assert guards.state["daily"]["start_equity"] == 1000
+    assert guards.state["daily"]["source"] == "first reading of the day"
+
+
+def test_unreadable_history_falls_back_to_first_reading(tmp_path):
+    def history(midnight, now):
+        raise OSError("terminal busy")
+
+    guards = g.Guardrails(TAG, path=tmp_path / "gr.json", trade_rows=lambda: [], day_start=history)
+    guards.observe(acct(990), T0)
+    assert guards.state["daily"]["start_equity"] == 990
+    assert "deal history unavailable" in guards.state["daily"]["source"]
+
+
+def test_day_start_from_mt5_finds_positions_across_midnight(mt5):
+    midnight = datetime(2026, 12, 14, tzinfo=timezone.utc)
+    ts = lambda h: (midnight + timedelta(hours=h)).timestamp()
+    mt5.account_info = lambda: make_account(balance=1000.0)
+    mt5.history_deals_get = lambda a, b: [
+        SimpleNamespace(time=ts(-1), entry=0, position_id=1, profit=0, commission=-0.03, swap=0, fee=0),
+        SimpleNamespace(time=ts(1), entry=1, position_id=1, profit=4.0, commission=-0.03, swap=0, fee=0),
+        SimpleNamespace(time=ts(2), entry=0, position_id=2, profit=0, commission=-0.03, swap=0, fee=0),
+    ]
+    mt5.positions_get = lambda: [SimpleNamespace(ticket=3, time=ts(-5))]
+    balance, source = g.day_start_from_mt5(midnight, midnight + timedelta(hours=3))
+    assert balance == pytest.approx(1000.0 - 4.0 + 0.03 + 0.03)   # the 23:00 deal is yesterday's
+    assert "2 position(s)" in source                                 # #1 closed today, #3 still open
 
 
 # ── Loss streak ────────────────────────────────────────────────────────

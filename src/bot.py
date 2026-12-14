@@ -34,7 +34,6 @@ CLI:
     python src/bot.py                    run
     python src/bot.py --halt             stop new trades (same as STOP in the app)
     python src/bot.py --resume           start again (same as START in the app)
-    python src/bot.py --clear-drawdown-halt   lift this version's drawdown halt (PC only)
     python src/bot.py --pairs            per-pair performance table
     python src/bot.py --enable EURJPY    put a disabled pair back in play
     python src/bot.py --disable EURJPY   take a pair out by hand
@@ -80,7 +79,7 @@ import credentials as mt5_credentials  # noqa: E402
 import news_fetcher  # noqa: E402
 import news_filter  # noqa: E402
 from graph import STRATEGY_TAG, run_brave_graph  # noqa: E402
-from guardrails import HALT_CODES, Guardrails, clear_drawdown_halt, limits_dict  # noqa: E402
+from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook, _fb_key  # noqa: E402
 from safety import LiveAccountError, account_mode, require_demo  # noqa: E402
@@ -163,7 +162,7 @@ class BraveBot:
 
         self.news_filter = NewsFilter()
         self.pairs       = PairBook()
-        self.guardrails  = Guardrails(STRATEGY_TAG)
+        self.guardrails  = Guardrails(STRATEGY_TAG, day_start=day_start_from_mt5)
 
         log.info("=" * 60)
         log.info(f"INITIALIZING {BOT_VERSION} — strategy {Strategy.NAME} {Strategy.VERSION}")
@@ -953,17 +952,7 @@ def _cli(argv: list[str]) -> bool:
                   f"(by {before.get('source')}, since {before.get('halted_at')}).")
         else:
             print("Was not stopped.")
-        print("Guardrail halts are separate and unchanged (see --clear-drawdown-halt).")
-        return True
-
-    if "--clear-drawdown-halt" in argv:
-        cleared = clear_drawdown_halt(STRATEGY_TAG)
-        if cleared is None:
-            print(f"{STRATEGY_TAG} is not halted on drawdown.")
-        else:
-            log_event("guardrail", "DRAWDOWN_HALT", "terminal", "cleared", str(cleared))
-            print(f"Cleared drawdown halt for {STRATEGY_TAG}: {cleared.get('reason')}")
-            print("Peak equity restarts from the next equity reading.")
+        print("Guardrail halts are separate and unchanged. A drawdown halt ends the version (D29).")
         return True
 
     if "--logout" in argv:
