@@ -1,7 +1,7 @@
 """
 trade_executor.py — MT5 order placement, validated and logged.
 
-Single execution path for the whole bot: the LangGraph EXECUTE node is the
+Single execution path for the whole bot: the pipeline's EXECUTE step is the
 only caller of place_order(), so risk sizing, price rounding and error
 handling live in one place.
 

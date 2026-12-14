@@ -37,7 +37,7 @@ Demo first, verified on Myfxbook. Live only once the data proves an edge.
    each closed M1 bar (+2 s): guardrail status → bot_status/guardrails;
    unless STOPPED, for each OPEN pair:
         ▼
-   graph.py ── DETECT ──── strategy.analyze() → log_evaluation()  (every call)
+   pipeline.py ── DETECT ──── strategy.analyze() → log_evaluation()  (every call)
         │        no signal → END
         │        signal on DISABLED pair → END (shadow signal, evaluation log only)
         ▼
@@ -97,7 +97,7 @@ Candle shape: `{time, open, high, low, close, volume, spread}`.
 
 ---
 
-## LangGraph Pipeline (`src/graph.py`)
+## Pipeline (`src/pipeline.py`, plain functions)
 
 | Node | Responsibility | Failure behaviour |
 |---|---|---|

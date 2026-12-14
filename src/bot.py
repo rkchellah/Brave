@@ -1,9 +1,9 @@
 """
 bot.py — Brave v4 runtime.
 
-Owns everything around the LangGraph pipeline: MT5 and Firebase connections,
+Owns everything around the trading pipeline (pipeline.py): MT5 and Firebase connections,
 the trading universe, pair pruning, health checks and the main loop. The
-trading decision lives in graph.py and strategy.py; order placement in
+trading decision lives in pipeline.py and strategy.py; order placement in
 trade_executor.py.
 
 The bot trades every forex pair the account offers (SYMBOLS=ALL), evaluates
@@ -19,7 +19,7 @@ Main loop:
                    guardrails track the day's start and the peak equity
     every 15 s     back-fill exits of closed trades → R multiple → pair stats
                    → disable failing pairs → publish pair_performance
-    each new M1    (2 s after the bar closes) guardrail status, then the graph
+    each new M1    (2 s after the bar closes) guardrail status, then the pipeline
                    on every open pair — skipped while STOPPED. A guardrail
                    block does not skip it: setups are still detected and
                    recorded as blocked (D26), RISK_CHECK refuses the trade.
@@ -78,7 +78,7 @@ import control  # noqa: E402
 import credentials as mt5_credentials  # noqa: E402
 import news_fetcher  # noqa: E402
 import news_filter  # noqa: E402
-from graph import STRATEGY_TAG, run_brave_graph  # noqa: E402
+from pipeline import STRATEGY_TAG, run_pipeline  # noqa: E402
 from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook, _fb_key  # noqa: E402
@@ -596,7 +596,7 @@ class BraveBot:
 
         for symbol in open_markets:
             try:
-                result = run_brave_graph(symbol, config, firebase_refs,
+                result = run_pipeline(symbol, config, firebase_refs,
                                          pair_status=self.pairs.status(symbol),
                                          news_filter=self.news_filter,
                                          guardrails=self.guardrails)

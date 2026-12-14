@@ -56,7 +56,7 @@ install cannot resolve to the wrong interpreter:
 Verify:
 
 ```powershell
-& ".\.venv\Scripts\python.exe" -c "import MetaTrader5, langgraph, openai, finnhub; print('deps ready')"
+& ".\.venv\Scripts\python.exe" -c "import MetaTrader5, firebase_admin, finnhub; print('deps ready')"
 ```
 
 ---

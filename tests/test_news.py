@@ -99,6 +99,6 @@ def test_group_by_currency():
 
 
 def test_no_ai_left():
-    import graph
+    import pipeline as graph
     assert not hasattr(news_fetcher, "format_headlines_for_llm")
     assert not any("deepseek" in name.lower() for name in dir(graph))

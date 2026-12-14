@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import graph
+import pipeline as graph
 import guardrails
 from conftest import make_account
 from news_filter import BLACKOUT, CALENDAR_DOWN, CLEAR
@@ -72,7 +72,7 @@ def pipe(mt5, monkeypatch):
 
 
 def run(pipe, news=None, guards=None):
-    return graph.run_brave_graph("EURUSD", {}, {"alerts_ref": pipe.alerts},
+    return graph.run_pipeline("EURUSD", {}, {"alerts_ref": pipe.alerts},
                                  news_filter=news or FakeNews(), guardrails=guards or FakeGuards())
 
 
@@ -94,7 +94,7 @@ def test_news_blackout_blocks_after_detect_and_is_recorded(pipe):
 
 
 def test_missing_news_filter_fails_closed(pipe):
-    result = graph.run_brave_graph("EURUSD", {}, {}, news_filter=None, guardrails=FakeGuards())
+    result = graph.run_pipeline("EURUSD", {}, {}, news_filter=None, guardrails=FakeGuards())
     assert result["news_state"] == CALENDAR_DOWN and not pipe.sent
 
 
@@ -108,7 +108,7 @@ def test_guardrail_blocks_in_risk_check(pipe):
 
 
 def test_missing_guardrails_fail_closed(pipe):
-    result = graph.run_brave_graph("EURUSD", {}, {}, news_filter=FakeNews(), guardrails=None)
+    result = graph.run_pipeline("EURUSD", {}, {}, news_filter=FakeNews(), guardrails=None)
     assert not result["risk_ok"] and not pipe.sent
 
 
@@ -122,3 +122,12 @@ def test_no_setup_writes_no_trade_row(pipe):
     FakeStrategy.signal = None
     run(pipe)
     assert pipe.rows == [] and pipe.alerts.pushed == []
+
+
+def test_langgraph_is_gone():
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    assert "langgraph" not in (root / "requirements.txt").read_text(encoding="utf-8").lower()
+    for py in (root / "src").glob("*.py"):
+        assert "langgraph" not in py.read_text(encoding="utf-8").lower(), py.name

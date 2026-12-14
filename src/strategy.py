@@ -33,7 +33,7 @@ against what the market actually offered.
 Only closed bars are used (copy_rates_from_pos start=1): a forming bar repaints
 and makes live behaviour differ from any backtest.
 
-Contract (graph.py depends on this):
+Contract (pipeline.py depends on this):
     Strategy(config).analyze(symbol, provided_rates=None) -> signal dict | None
     provided_rates = {mt5.TIMEFRAME_M15: [...], mt5.TIMEFRAME_M5: [...],
                       mt5.TIMEFRAME_M1: [...], "tick": {"bid": .., "ask": ..}}
@@ -108,7 +108,7 @@ FEATURE_NAMES = (
 # Stages, in pipeline order. The stage an evaluation stopped at is logged, so
 # counting stages over a week shows which rule filters the most.
 STAGES = (
-    "news_pause",      # no longer emitted: the news blackout now runs after DETECT (graph.py)
+    "news_pause",      # no longer emitted: the news blackout now runs after DETECT (pipeline.py)
     "no_data",
     "blocked_hour",
     "m15_no_trend",

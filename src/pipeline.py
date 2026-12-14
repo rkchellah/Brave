@@ -1,8 +1,11 @@
 """
-graph.py — Brave LangGraph pipeline.
+pipeline.py — Brave's trading pipeline, as plain functions (step 6c, no graph framework).
 
 Pipeline:
     DETECT → NEWS → RISK_CHECK → EXECUTE
+
+run_pipeline() calls the four steps in order and stops at the first one that
+says no. No framework: each step takes the state dict and returns a new one.
 
 DETECT:     The strategy evaluates the symbol on its latest closed M1 bar. Every
             evaluation is logged (stage + features), signal or not.
@@ -35,7 +38,6 @@ from datetime import datetime, timezone
 from typing import Any, TypedDict
 
 import MetaTrader5 as mt5
-from langgraph.graph import END, StateGraph
 
 from config import MAX_OPEN_TOTAL, MAX_TRADES
 from guardrails import spread_check
@@ -226,50 +228,24 @@ def node_execute(state: BraveState) -> BraveState:
     }
 
 
-# ── Routing ───────────────────────────────────────────────────────────
-def route_after_detect(state: BraveState) -> str:
-    return END if state.get("abort") or not state.get("signal") else "news"
-
-
-def route_after_news(state: BraveState) -> str:
-    return "risk_check" if state.get("news_state") == CLEAR else END
-
-
-def route_after_risk(state: BraveState) -> str:
+# ── Order of steps ────────────────────────────────────────────────────
+def _steps(state: BraveState) -> BraveState:
+    """DETECT → NEWS → RISK_CHECK → EXECUTE, stopping at the first refusal."""
+    state = node_detect(state)
+    if state.get("abort") or not state.get("signal"):
+        return state
+    state = node_news(state)
+    if state.get("news_state") != CLEAR:
+        return state
+    state = node_risk_check(state)
     if not state.get("risk_ok"):
-        log.info(f"[ROUTE] {state['symbol']}: Risk failed — {state.get('risk_reason')}")
-        return END
-    return "execute"
-
-
-# ── Build ─────────────────────────────────────────────────────────────
-_GRAPH = None
-
-
-def build_brave_graph():
-    """Compile once and reuse — compiling per symbol per cycle is waste."""
-    global _GRAPH
-    if _GRAPH is not None:
-        return _GRAPH
-
-    g = StateGraph(BraveState)
-    g.add_node("detect",     node_detect)
-    g.add_node("news",       node_news)
-    g.add_node("risk_check", node_risk_check)
-    g.add_node("execute",    node_execute)
-
-    g.set_entry_point("detect")
-    g.add_conditional_edges("detect",     route_after_detect, {"news": "news", END: END})
-    g.add_conditional_edges("news",       route_after_news,   {"risk_check": "risk_check", END: END})
-    g.add_conditional_edges("risk_check", route_after_risk,   {"execute": "execute", END: END})
-    g.add_edge("execute", END)
-
-    _GRAPH = g.compile()
-    return _GRAPH
+        log.info(f"[PIPELINE] {state['symbol']}: Risk failed — {state.get('risk_reason')}")
+        return state
+    return node_execute(state)
 
 
 # ── Entry point ───────────────────────────────────────────────────────
-def run_brave_graph(symbol: str, config: dict, firebase: dict,
+def run_pipeline(symbol: str, config: dict, firebase: dict,
                     pair_status: str = "ACTIVE", news_filter=None,
                     guardrails=None) -> BraveState:
     """Called by bot.py for each symbol on each new M1 bar. Never raises."""
@@ -295,9 +271,9 @@ def run_brave_graph(symbol: str, config: dict, firebase: dict,
     }
 
     try:
-        result = build_brave_graph().invoke(initial)
+        result = _steps(initial)
     except Exception as e:
-        log.error(f"[GRAPH] {symbol}: Pipeline failed — {e}")
+        log.error(f"[PIPELINE] {symbol}: Pipeline failed — {e}")
         traceback.print_exc()
         result = {**initial, "abort": True, "abort_reason": f"Pipeline error: {e}"}
 
@@ -331,7 +307,7 @@ def _push_blocked(state: BraveState) -> None:
             "sent_at":    datetime.now(timezone.utc).isoformat(),
         })
     except Exception as e:
-        log.error(f"[GRAPH] {state.get('symbol')}: blocked-setup alert failed: {e}")
+        log.error(f"[PIPELINE] {state.get('symbol')}: blocked-setup alert failed: {e}")
 
 
 def _log_signal_row(state: BraveState) -> None:

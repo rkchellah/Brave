@@ -177,7 +177,6 @@ This table is the current state, not the final contract. Step 9 of the build ord
 - **Blocked signals have no outcome.** NEWS_BLOCKED and RISK_FAIL rows, and shadow signals on disabled pairs, record levels but not what would have happened. Measuring a gate's value needs those resolved from price history.
 - **App and PC clocks.** STOP/START are ordered by timestamp. App commands carry the phone's clock, terminal ones the PC's; if they disagree by more than the gap between two commands, the later one can be ignored as stale. `logs/events.csv` shows it when that happens.
 - **Small samples.** 30 trades per pair is an early signal, not proof.
-- **Python 3.14 + LangChain.** LangChain's Pydantic v1 warning is harmless today, but `graph.py` breaks at import if v1 support is dropped.
 - **Windows only.** The MetaTrader5 package has no Linux or macOS build.
 
 ## Project structure
@@ -186,7 +185,7 @@ This table is the current state, not the final contract. Step 9 of the build ord
 Brave/
 ├── src/
 │   ├── bot.py            # Runtime: MT5/Firebase, universe, M1 loop, reconcile, CLI
-│   ├── graph.py          # LangGraph: DETECT → NEWS → RISK_CHECK → EXECUTE
+│   ├── pipeline.py       # plain functions: DETECT → NEWS → RISK_CHECK → EXECUTE
 │   ├── strategy.py       # THE strategy — all trading rules and parameters
 │   ├── pair_stats.py     # Per-pair stats (R-based) and pruning
 │   ├── trade_logger.py   # Every CSV
