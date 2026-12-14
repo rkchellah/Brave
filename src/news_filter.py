@@ -198,6 +198,22 @@ class NewsFilter:
         return {"time": t.isoformat(), "currency": e["currency"], "title": str(e.get("title") or ""),
                 "window_start": (t - before).isoformat(), "window_end": (t + after).isoformat()}
 
+    def next_event_time(self, symbol: str, now: datetime | None = None) -> datetime | None:
+        """
+        Time of the next high-impact event (now or later) for the symbol's
+        currencies: the exit manager closes trades 10 min before it (D30).
+        None when there is none, or the calendar is down (stop and target still hold).
+        """
+        self._refresh_if_stale()
+        now = now or datetime.now(timezone.utc)
+        if not self.calendar_ok:
+            return None
+        wanted = set(SYMBOL_CURRENCIES.get(symbol.upper(), []))
+        times = [e["_parsed_time"] for e in self._events
+                 if e.get("impact") == "High" and e.get("currency") in wanted
+                 and e.get("_parsed_time") is not None and e["_parsed_time"] >= now]
+        return min(times) if times else None
+
     @property
     def calendar_ok(self) -> bool:
         return (self._last_success is not None and

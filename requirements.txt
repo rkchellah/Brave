@@ -6,4 +6,5 @@ MetaTrader5==5.0.5640      # Broker connection, market data, order execution
 firebase-admin>=6.5.0      # Realtime Database sync with the mobile app
 finnhub-python==2.4.27     # Headlines for the app's News screen
 requests==2.32.5           # ForexFactory economic calendar
+tzdata>=2024.1             # Europe/London session hours on Windows (D31)
 numpy==2.4.3               # Strategy indicators and pair scoring

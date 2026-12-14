@@ -79,6 +79,9 @@ import credentials as mt5_credentials  # noqa: E402
 import news_fetcher  # noqa: E402
 import news_filter  # noqa: E402
 from pipeline import STRATEGY_TAG, run_pipeline  # noqa: E402
+import exits  # noqa: E402
+import sessions  # noqa: E402
+from trade_executor import MAGIC_NUMBER, close_position  # noqa: E402
 from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook, _fb_key  # noqa: E402
@@ -121,15 +124,6 @@ logging.basicConfig(level=logging.INFO, handlers=[_log_handler, _console])
 log = logging.getLogger(__name__)
 
 
-def _exit_reason_from_levels(price: float, sl: str, tp: str) -> str:
-    """When MT5 doesn't tag SL/TP, pick the closer of the logged levels."""
-    try:
-        sl_f, tp_f = float(sl), float(tp)
-    except (TypeError, ValueError):
-        return "CLOSED"
-    return "SL" if abs(float(price) - sl_f) <= abs(float(price) - tp_f) else "TP"
-
-
 class BraveBot:
     BAR_SECONDS            = 60     # M1 — the execution timeframe
     BAR_CLOSE_DELAY        = 2      # seconds after the bar closes before evaluating
@@ -163,6 +157,8 @@ class BraveBot:
         self.news_filter = NewsFilter()
         self.pairs       = PairBook()
         self.guardrails  = Guardrails(STRATEGY_TAG, day_start=day_start_from_mt5)
+        self.exits       = exits.ExitManager(mt5, close_position, self.news_filter.next_event_time,
+                                             MAGIC_NUMBER)
 
         log.info("=" * 60)
         log.info(f"INITIALIZING {BOT_VERSION} — strategy {Strategy.NAME} {Strategy.VERSION}")
@@ -578,6 +574,11 @@ class BraveBot:
         # LiveAccountError propagates out of run() and stops the process.
         require_demo(mt5.account_info())
 
+        if not sessions.in_entry_window(datetime.now(timezone.utc)):
+            # D31: no new entries outside 08:00–12:00 / 13:00–17:00 UK
+            self._update_status({"trading_active": False})
+            return
+
         open_markets = self._open_markets()
         if not open_markets:
             self._update_status({"trading_active": False, "paused_reason": None})
@@ -657,6 +658,16 @@ class BraveBot:
             self._guard_code = code
         self._update_status({"guardrails": status, "paused_reason": code})
 
+    def _run_exits(self) -> None:
+        try:
+            for done in self.exits.run():
+                log_event("exit", done["reason"], "bot", "closed",
+                          f"{done['symbol']} #{done['ticket']} {done['direction']} @ {done['price']}")
+        except LiveAccountError:
+            raise
+        except Exception as e:
+            log.error(f"Exit manager error: {e}")
+
     def _observe_equity(self) -> None:
         """Every tick: day start and peak equity. A new drawdown halt is reported at once."""
         try:
@@ -702,9 +713,6 @@ class BraveBot:
 
         entry_out    = getattr(mt5, "DEAL_ENTRY_OUT", 1)
         entry_out_by = getattr(mt5, "DEAL_ENTRY_OUT_BY", 3)
-        reason_sl    = getattr(mt5, "DEAL_REASON_SL", 4)
-        reason_tp    = getattr(mt5, "DEAL_REASON_TP", 5)
-        reason_so    = getattr(mt5, "DEAL_REASON_SO", 6)
 
         out_by_ticket: dict[int, list] = {}
         for deal in deals:
@@ -717,6 +725,7 @@ class BraveBot:
             if order_id and order_id != pos_id:
                 out_by_ticket.setdefault(order_id, []).append(deal)
 
+        bot_closes = exits.load_exits()
         closed = 0
         for fill in pending:
             ticket = int(fill["ticket"])
@@ -725,9 +734,9 @@ class BraveBot:
                 continue
             last = outs[-1]
             exit_price  = float(getattr(last, "price", 0) or 0)
-            reason_code = int(getattr(last, "reason", 0) or 0)
-            exit_reason = ({reason_sl: "SL", reason_tp: "TP", reason_so: "STOP_OUT"}.get(reason_code)
-                           or _exit_reason_from_levels(exit_price, fill["sl"], fill["tp"]))
+            reason_code = getattr(last, "reason", None)
+            exit_reason = exits.classify_close(None if reason_code is None else int(reason_code),
+                                               (bot_closes.get(str(ticket)) or {}).get("reason"))
             pnl = sum(float(getattr(d, "profit", 0) or 0) + float(getattr(d, "swap", 0) or 0)
                       + float(getattr(d, "commission", 0) or 0) for d in outs)
             exit_time = datetime.fromtimestamp(int(getattr(last, "time", 0) or 0), tz=timezone.utc).isoformat()
@@ -860,6 +869,7 @@ class BraveBot:
         evaluation cycle — the one place new trades come from — is skipped.
         """
         self._apply_control_state()
+        self._run_exits()            # D30 exits: every tick, also while STOPPED (D22)
         self._observe_equity()
         self._update_fast_status()
         self._reconcile_closed_trades()

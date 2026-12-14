@@ -348,13 +348,21 @@ They replace earlier strategy and exit decisions.
 - **Session close:** every open trade is closed at 17:00 UK.
 - **News exit stays:** close open trades 10 minutes before a high-impact event.
 `exit_reason` values: stop-loss, take-profit, 17:00 UK close, news exit
-(plus manual/unknown from reconciliation). **Status:** not built.
+(plus manual/unknown from reconciliation). **Status:** exits built 2026-12-14
+(`src/exits.py`, step 7); the stop and target values come from the strategy
+(step 12). Agent choices: the manager also checks the attached stop/target on
+every tick as a safety net (BUY on the bid, SELL on the ask); "17:00 close"
+means nothing is held 17:00–08:00 UK or at weekends, so a trade still open
+after a restart in that time is closed at once; with the calendar down there
+is no news exit (stop and target still hold); `stop_out` is kept as a reason
+for broker stop-outs.
 
 ### D31 — Session hours in Europe/London time (Owner)
 **Decision:** new entries only 08:00–12:00 and 13:00–17:00 UK
 (`Europe/London`, so BST/GMT is handled). No entries 17:00–08:00 UK.
 The guardrails' daily-loss day stays 00:00 UTC (brave-plan.md).
-**Status:** not built.
+**Status:** built 2026-12-14 (`src/sessions.py`); outside the windows the bot
+runs no entry cycle at all, so no setups are evaluated or published then.
 
 ### D32 — Guardrail spec approved as in brave-plan.md (Owner) — refines D16
 Size = 0.5% × balance / (stop pips × broker pip value), rounded down to 0.01,

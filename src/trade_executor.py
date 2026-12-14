@@ -262,6 +262,43 @@ def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave")
         return _failure(symbol, None, f"Unexpected error: {e}")
 
 
+def close_position(position, reason: str, deviation: int = 20) -> dict:
+    """
+    Close one open position at market (exit manager, D30). A BUY is closed by a
+    SELL at the bid, a SELL by a BUY at the ask. Never raises.
+    """
+    symbol = position.symbol
+    try:
+        info = mt5.symbol_info(symbol)
+        tick = mt5.symbol_info_tick(symbol)
+        if info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
+            return _failure(symbol, None, "No quote to close at")
+        is_buy = int(position.type) == mt5.ORDER_TYPE_BUY
+        price = round(tick.bid if is_buy else tick.ask, info.digits)
+        request = {
+            "action":    mt5.TRADE_ACTION_DEAL,
+            "symbol":    symbol,
+            "position":  int(position.ticket),
+            "volume":    float(position.volume),
+            "type":      mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
+            "price":     price,
+            "deviation": deviation,
+            "magic":     MAGIC_NUMBER,
+            "comment":   f"Brave {reason}"[:31],
+            "type_time": mt5.ORDER_TIME_GTC,
+        }
+        result = _send_with_fallbacks(request, info, symbol)
+        if result is None:
+            return _failure(symbol, None, f"order_send returned nothing ({mt5.last_error()})")
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            return _failure(symbol, result.retcode, getattr(result, "comment", "") or "Close rejected")
+        return {"ok": True, "ticket": int(position.ticket), "price": getattr(result, "price", price) or price,
+                "lot": float(position.volume), "retcode": result.retcode, "error": None}
+    except Exception as e:
+        log.exception(f"[{symbol}] Unexpected close error: {e}")
+        return _failure(symbol, None, f"Unexpected error: {e}")
+
+
 def _send_with_fallbacks(request: dict, info, symbol: str):
     """Send the order, retrying on unsupported filling mode and transient errors."""
     result = None

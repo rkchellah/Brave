@@ -46,6 +46,7 @@ def bot(monkeypatch, tmp_path):
 
 def stub_loop_parts(b, monkeypatch):
     for name in ("_update_fast_status", "_reconcile_closed_trades", "_refresh_universe", "_run_cycle",
+                 "_run_exits",
                  "_observe_equity", "_publish_news", "_watch_guardrails"):
         monkeypatch.setattr(b, name, (lambda n: lambda *a, **k: b.calls.append(n))(name), raising=False)
 
@@ -73,6 +74,14 @@ def test_startup_accepts_demo_account(bot, mt5):
     assert bot._init_mt5() is True
 
 
+def test_no_entry_cycle_outside_uk_window(bot, mt5, monkeypatch):
+    mt5.account_info = lambda: make_account()
+    monkeypatch.setattr(bot_module.sessions, "in_entry_window", lambda now: False)
+    monkeypatch.setattr(bot, "_open_markets", lambda: pytest.fail("must not look for markets"), raising=False)
+    bot._run_cycle()
+    assert bot.status["trading_active"] is False
+
+
 def test_cycle_stops_bot_if_account_switched_to_live(bot, mt5):
     mt5.account_info = lambda: make_account(mode=2)
     with pytest.raises(LiveAccountError):
@@ -87,6 +96,7 @@ def test_halted_tick_skips_cycle_but_keeps_monitoring(bot, monkeypatch):
     assert bot.halted is True
     assert "_run_cycle" not in bot.calls
     assert "_reconcile_closed_trades" in bot.calls, "exits must still be reconciled while halted"
+    assert "_run_exits" in bot.calls, "the exit manager must run while STOPPED (D22, D30)"
     assert "_update_fast_status" in bot.calls
     assert "_watch_guardrails" in bot.calls, "guardrail status must still be published while stopped"
     assert bot.status["is_running"] is False and bot.status["halted"] is True
