@@ -21,6 +21,7 @@ export const STATES = [
   { key: 'offline', label: 'Bot offline' },
   { key: 'calendar_down', label: 'Calendar down' },
   { key: 'fresh', label: 'New version, no trades' },
+  { key: 'observe', label: 'Observe only' },
 ];
 
 const iso = (ms) => new Date(ms).toISOString().replace('.000Z', '+00:00');
@@ -190,7 +191,7 @@ function base() {
       heartbeat_at: MOCK_NOW - 12000, bot_online: true, bot_version: 'Brave v4.0', contract_version: '1',
       control: { state: 'running', stopped_by: null, stopped_at: null,
         last_command: { action: 'start', issued_at: at('08:10'), outcome: 'started', handled_at: at('08:10') } },
-      trading_active: true, markets_open: 8,
+      trading_active: true, observe_only: false, markets_open: 8,
       session: { open: true, name: 'UK afternoon', until: at('17:00'), next_open: null,
         hours_uk: '08:00–12:00 and 13:00–17:00' },
       account: { login: 67322577, server: 'RoboForex-ECN', type: 'ECN', mode: 'DEMO', currency: 'USD',
@@ -202,7 +203,8 @@ function base() {
       daily_loss_pct: 0.009, daily_loss_limit_pct: 0.03, day_start_equity: 107.58,
       drawdown_pct: 0.038, drawdown_limit_pct: 0.10, peak_equity: 110.83,
       trades_this_hour: 1, max_trades_per_hour: 6, losses_in_a_row: 0, loss_streak_limit: 4,
-      loss_pause_until: null, cooldown_min: 15, max_spread_pips: 1.5, min_tp_spread_ratio: 4,
+      loss_pause_until: null, max_positions_per_pair: 1, cooldown_min: 15, max_spread_pips: 1.5,
+      min_tp_spread_ratio: 4,
       updated_at: minsAgo(0.3),
     },
     stats: {
@@ -304,6 +306,14 @@ export function buildMock(key) {
       Object.assign(d.bot_status.account, { balance: 106.62, equity: 106.62, floating: 0, open_trades: 0,
         pending_orders: 0 });
       d.strategy.version = '2'; d.strategy.fingerprint = 'b71d04';
+      break;
+    case 'observe':
+      d.bot_status.observe_only = true;
+      d.bot_status.trading_active = false;
+      d.orders = {};
+      d.bot_status.account.pending_orders = 0;
+      d.activity.mn = { type: 'system', at: at('00:00'), code: 'OPEN_AT_MIDNIGHT',
+        reason: '1 position open at 00:00 UTC: EURUSD #81234 (manual)' };
       break;
     default:
       break;

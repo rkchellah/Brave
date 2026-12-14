@@ -372,8 +372,16 @@ per pair after an entry; max 6 entries in any rolling 60 min; 4 trades in a
 row below $0 after costs → 60-min pause (≥ $0 resets); daily loss 3% below the
 00:00 UTC equity (rebuilt from MT5 history if offline); drawdown 10% from peak
 halts the version; START cannot clear daily-loss or drawdown halts; every skip
-logged with rule and numbers. **Status:** mostly built in step 5; the per-pair
-cooldown, one-per-pair and the min-lot skip still need checking against the code.
+logged with rule and numbers. **Status:** built (2026-12-14). One position or
+pending order per pair (`PAIR_OPEN`, fixed at 1; `MAX_TRADES` config removed)
+and the 15-minute cooldown after the bot's last entry on the pair
+(`PAIR_COOLDOWN`, `PAIR_COOLDOWN_MIN`) are in `guardrails.check_pair`, run in
+RISK_CHECK; the entry time is the later of MT5 deal history (bot's magic) and
+the local trade log. The min-lot rule was wrong in code: the lot was rounded
+to nearest and then raised to the broker minimum, so a small account risked
+more than 0.5%. Now rounded down; below the minimum = skip
+("MIN_LOT_EXCEEDS_RISK: min lot exceeds risk"). Both are in the contract
+(`guardrails.max_positions_per_pair`, `guardrails.cooldown_min`).
 
 ### D33 — Strategy v1 = brave-strategy-v1.md (Owner) — supersedes D3, D4, D19 in part
 **Decision:** JeaFx structure + supply/demand zones: H4/H1 trend (S1–S9),
@@ -450,8 +458,9 @@ Made within D30–D36 and the Firebase contract; each can be overruled.
   best threshold is still the owner's open question, so it does not decide).
 - **Fingerprint (8b, `src/version.py`).** 6 hex characters of a hash over the
   strategy's name and parameters, the exit values (17:00 UK close, news exit
-  10 min) and the UK entry windows. Guardrails and risk per trade are left
-  out (account protection, not strategy). `logs/<account>/versions.json`
+  10 min), the UK entry windows, and — owner correction 2026-12-14 — risk
+  per trade, the account cap and every guardrail value (D32), including the
+  pair cooldown. `logs/<account>/versions.json`
   keeps each version's fingerprint, first start and balance at that start;
   a changed fingerprint under the same version stops the bot (exit code 3).
 - **Publisher (step 9, `src/publisher.py`).** Builds each contract node from
@@ -465,3 +474,30 @@ Made within D30–D36 and the Firebase contract; each can be overruled.
   open. The app's command acknowledgement uses the app's timestamp string
   exactly as written (`control.json` → `last_command`). `trades` is written
   whole when it changes; fine at 100s of trades, to revisit if it grows.
+- **Correction (owner, 2026-12-14): "Pair cooldown 15 min" is D32**, not an
+  invented app value. The step 9 report was wrong to call it that.
+- **Observe-only mode (owner, 2026-12-14).** `OBSERVE_ONLY` in config, default
+  `true` until strategy v1 exists. The bot runs exits, order management,
+  guardrail tracking and publishing, but calls no strategy and sends no new
+  order (`bot_status.observe_only`, Home: "Observing · no new trades").
+  Checked twice: the cycle returns before the pipeline, and
+  `trade_executor` refuses any order_send while it is on.
+- **1.0-baseline never trades on ECN (owner).** `safety.entry_refusal`: with
+  `OBSERVE_ONLY=false`, the bot refuses to start (exit code 4) on an account
+  whose server name contains "ECN" while `STRATEGY_VERSION` is
+  `1.0-baseline`, and the same check refuses every order at the last gate.
+- **Positions open at 00:00 UTC (owner).** Once a UTC day the bot checks for
+  positions opened before 00:00 that are still open, and emits activity
+  `system` / `OPEN_AT_MIDNIGHT` with the list (bot's or manual); the app shows
+  it in red, also under Guards. Positions open at midnight but closed before a
+  bot that was offline came back are not seen (the daily baseline's `source`
+  still counts them).
+- **MT5 server time (agent, found 2026-12-14).** MT5 deal and position times
+  are the broker's clock (New York + 7 h: UTC+2 now), not UTC. The ledger's
+  `closed_at`, limit fill times, the daily-baseline rebuild, the cooldown and
+  the midnight check now convert with `src/servertime.py`. Without it every close
+  time would have been 2 h late (the code had not run yet, so no stored data
+  is affected). Verified for bar and tick times on both demos;
+  **deal times are assumed to use the same clock** — the owner's manual ECN
+  trades are the check. The bot logs a warning at startup if a fresh tick does
+  not fit the model.

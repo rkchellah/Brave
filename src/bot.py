@@ -61,10 +61,10 @@ from config import (  # noqa: E402
     LOG_DIR,
     LOT_SIZE,
     MAX_OPEN_TOTAL,
-    MAX_TRADES,
     MT5_LOGIN,
     MT5_PASSWORD,
     MT5_SERVER,
+    OBSERVE_ONLY,
     PRUNE_MIN_EXPECTANCY_R,
     PRUNE_MIN_PROFIT_FACTOR,
     PRUNE_MIN_TRADES,
@@ -86,11 +86,12 @@ import publisher as pub  # noqa: E402
 import version as version_module  # noqa: E402
 from ledger import Ledger, close_from_deals, today_stats, version_stats  # noqa: E402
 import sessions  # noqa: E402
+from servertime import clock_matches, to_utc  # noqa: E402
 from trade_executor import MAGIC_NUMBER, close_position  # noqa: E402
 from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook  # noqa: E402
-from safety import LiveAccountError, account_mode, require_demo  # noqa: E402
+from safety import LiveAccountError, account_mode, account_type, entry_refusal, require_demo  # noqa: E402
 from strategy import STRATEGY_VERSION, Strategy  # noqa: E402
 from trade_logger import list_open_fills, log_event, update_row, update_trade_outcome  # noqa: E402
 
@@ -138,10 +139,8 @@ def _last_closed_close(symbol: str, timeframe: str) -> float | None:
     return None if rates is None or len(rates) == 0 else float(rates[0]["close"])
 
 
-def _account_type(server: str) -> str:
-    """'ECN' or 'PRO' from the broker server name (RoboForex-ECN, RoboForex-Pro), else the name."""
-    up = (server or "").upper()
-    return "ECN" if "ECN" in up else "PRO" if "PRO" in up else (server or "UNKNOWN")
+class BaselineOnEcnRefused(RuntimeError):
+    """The 1.0-baseline strategy must never trade on the ECN account."""
 
 
 class BraveBot:
@@ -211,7 +210,15 @@ class BraveBot:
         log.info(f"Strategy {STRATEGY_VERSION} fingerprint {self.fingerprint} "
                  f"(first started {self.version_info['first_start']})")
 
+        refusal = entry_refusal(account, STRATEGY_VERSION, OBSERVE_ONLY) if account else None
+        if refusal and not OBSERVE_ONLY:
+            raise BaselineOnEcnRefused(f"{refusal}. Set OBSERVE_ONLY=true in .env, or deploy strategy v1.")
+        if OBSERVE_ONLY:
+            log.warning("OBSERVE-ONLY: exits, order management and publishing run; no strategy is "
+                        "called and no new orders are sent (OBSERVE_ONLY=false to trade)")
+
         self._refresh_universe(force=True)
+        self._check_server_clock()
         log.info("Brave bot ready")
 
     # ═══════════════════════════════════════════════════════════════
@@ -579,6 +586,11 @@ class BraveBot:
         # LiveAccountError propagates out of run() and stops the process.
         require_demo(mt5.account_info())
 
+        if OBSERVE_ONLY:
+            # Observe-only: exits, orders and publishing run in _tick; no strategy is called
+            self._update_status({"trading_active": False})
+            return
+
         if not sessions.in_entry_window(datetime.now(timezone.utc)):
             # D31: no new entries outside 08:00–12:00 / 13:00–17:00 UK
             self._update_status({"trading_active": False})
@@ -591,7 +603,6 @@ class BraveBot:
 
         config = {
             "lot_size":       LOT_SIZE,
-            "max_trades":     MAX_TRADES,
             "max_open_total": MAX_OPEN_TOTAL,
         }
         firebase_refs = {}
@@ -688,6 +699,30 @@ class BraveBot:
         except Exception as e:
             log.error(f"Exit manager error: {e}")
 
+    def _check_server_clock(self) -> None:
+        """servertime assumes server time = New York + 7 h; warn if a fresh tick disagrees."""
+        now = datetime.now(timezone.utc)
+        for symbol in list(self.universe)[:3]:
+            tick = mt5.symbol_info_tick(symbol)
+            if tick is None or not getattr(tick, "time", 0):
+                continue
+            if clock_matches(int(tick.time), now):
+                log.info(f"Server clock fits New York + 7 h ({symbol} tick)")
+            elif sessions.holding_allowed(now) or now.weekday() < 5 and 1 <= now.hour <= 20:
+                log.warning(f"SERVER CLOCK: {symbol} tick time does not fit New York + 7 h "
+                            f"(off by {(int(tick.time) - int(now.timestamp())) / 3600:+.1f} h from UTC). "
+                            "Deal and position times may be converted wrongly — check servertime.py")
+            return
+
+    def _check_midnight(self) -> None:
+        try:
+            positions = mt5.positions_get()
+            if positions is None:
+                return       # unreadable: try again next tick, do not mark the day checked
+            exits.check_midnight(positions, datetime.now(timezone.utc), MAGIC_NUMBER, activity.emit)
+        except Exception as e:
+            log.error(f"Midnight check error: {e}")
+
     def _observe_equity(self) -> None:
         """Every tick: day start and peak equity. A new drawdown halt is reported at once."""
         try:
@@ -748,7 +783,7 @@ class BraveBot:
 
     def _on_limit_fill(self, order: dict, position) -> None:
         """A pending limit filled: trade log row → EXECUTED, and the trade enters the ledger."""
-        opened = datetime.fromtimestamp(int(position.time), timezone.utc).isoformat()
+        opened = to_utc(position.time).isoformat()          # MT5 position time is server time
         update_row(order["order_id"], outcome="EXECUTED", entry=position.price_open, timestamp=opened)
         sig = order.get("signal") or {}
         self._open_in_ledger(order["symbol"], position.ticket, order["direction"], order["price"],
@@ -843,12 +878,12 @@ class BraveBot:
         acct = None
         if account is not None:
             acct = pub.account_node(account, MT5_LOGIN, getattr(account, "server", MT5_SERVER),
-                                    _account_type(getattr(account, "server", MT5_SERVER)),
+                                    account_type(getattr(account, "server", MT5_SERVER)),
                                     account_mode(account), len(positions), len(self.orders.orders))
-        trading = (online and not self.halted and not self._guard_code and markets_open > 0
-                   and session["open"])
+        trading = (online and not OBSERVE_ONLY and not self.halted and not self._guard_code
+                   and markets_open > 0 and session["open"])
         self.publisher.set("bot_status", pub.bot_status_node(
-            online=online, bot_version=BOT_VERSION, control_state=control.load(),
+            online=online, bot_version=BOT_VERSION, observe_only=OBSERVE_ONLY, control_state=control.load(),
             trading_active=trading, markets_open=markets_open, session=session, account=acct,
             last_cycle_at=self._status_local.get("last_cycle_at")), force=True)
         if account is not None:
@@ -869,7 +904,7 @@ class BraveBot:
         try:
             self.publisher.set("strategy", pub.strategy_node(
                 Strategy.describe(), self.fingerprint, version_module.exit_rules(),
-                {"risk_per_trade_pct": RISK_PER_TRADE_PCT, "max_trades_per_symbol": MAX_TRADES,
+                {"risk_per_trade_pct": RISK_PER_TRADE_PCT,
                  "max_open_total": MAX_OPEN_TOTAL, **limits_dict(self.guardrails.limits)},
                 list(self.universe)))
         except Exception as e:
@@ -925,6 +960,7 @@ class BraveBot:
         """
         self._apply_control_state()
         self._run_exits()            # D30 exits: every tick, also while STOPPED (D22)
+        self._check_midnight()       # alert once a UTC day if a position was open at 00:00
         self._manage_orders()        # pending limits: fills, and cancels (stopped, halt, window, news, zone)
         self._observe_equity()
         self._update_fast_status()
@@ -960,7 +996,8 @@ class BraveBot:
         log.info(f"Pruning: after {PRUNE_MIN_TRADES} trades if expectancy < {PRUNE_MIN_EXPECTANCY_R}R "
                  f"or PF < {PRUNE_MIN_PROFIT_FACTOR}")
         lim = self.guardrails.limits
-        log.info(f"Risk: {RISK_PER_TRADE_PCT:.1%}/trade, {MAX_TRADES}/symbol, {MAX_OPEN_TOTAL} total")
+        log.info(f"Risk: {RISK_PER_TRADE_PCT:.1%}/trade, 1/pair + {lim.pair_cooldown_min}-min cooldown, "
+                 f"{MAX_OPEN_TOTAL} total")
         log.info(f"Guardrails: daily loss {lim.daily_loss_pct:.0%}, drawdown {lim.max_drawdown_pct:.0%}, "
                  f"{lim.max_trades_per_hour} trades/h, {lim.loss_streak_limit} losses → "
                  f"{lim.loss_streak_pause_min} min pause, spread ≤ {lim.max_spread_pips} pips, "
@@ -1091,6 +1128,9 @@ if __name__ == "__main__":
     except version_module.FingerprintMismatch as e:
         log.critical(f"REFUSING TO START — {e}")
         sys.exit(3)
+    except BaselineOnEcnRefused as e:
+        log.critical(f"REFUSING TO START — {e}")
+        sys.exit(4)
     except Exception as e:
         log.error(f"Failed to start: {e}")
         traceback.print_exc()

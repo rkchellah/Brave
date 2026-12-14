@@ -22,6 +22,7 @@ function statusLine(d, app, now) {
   if (halted(d)) return { dot: colors.dot.warn, text: `Halted · ${upd}` };
   if (b.control.state === 'stopped') return { dot: colors.dot.off, text: `Stopped · ${upd}` };
   if (d.guardrails.blocked) return { dot: colors.dot.warn, text: `Paused · ${upd}` };
+  if (b.observe_only) return { dot: colors.dot.off, text: `Observing · no new trades · ${upd}` };
   return { dot: colors.dot.ok, text: `Running · ${upd}` };
 }
 

@@ -170,3 +170,46 @@ class ExitManager:
                 log.error(f"[exit] {pos.symbol} #{pos.ticket}: close for {reason} failed — "
                           f"{result.get('error')} (retrying every tick)")
         return done
+
+
+# ── Positions still open at 00:00 UTC (owner, 2026-12-14) ─────────────
+# D30 closes everything at 17:00 UK, so a position open at midnight means an
+# exit failed or a trade was placed by hand. It also shifts the daily-loss
+# baseline (its floating P/L is not in the 00:00 balance). One alert a UTC day.
+MIDNIGHT_PATH = Path(LOG_DIR) / "midnight_check.json"
+
+
+def open_at_midnight(positions, midnight: datetime, magic: int) -> list[dict]:
+    """Positions opened before `midnight` (MT5 times are server time)."""
+    from servertime import to_utc
+    out = []
+    for p in positions or ():
+        opened = to_utc(p.time)
+        if opened < midnight:
+            out.append({"ticket": int(p.ticket), "symbol": p.symbol,
+                        "direction": "BUY" if p.type == 0 else "SELL",
+                        "opened_at": opened.isoformat(), "bot": getattr(p, "magic", None) == magic})
+    return out
+
+
+def check_midnight(positions, now: datetime, magic: int, emit: Callable,
+                   path: Path = None) -> list[dict] | None:
+    """Once per UTC day: emit OPEN_AT_MIDNIGHT if any position was open at 00:00. Returns them, or None
+    if today was already checked."""
+    path = path or MIDNIGHT_PATH
+    today = now.astimezone(timezone.utc).date().isoformat()
+    try:
+        if json.loads(path.read_text(encoding="utf-8")).get("date") == today:
+            return None
+    except (OSError, ValueError):
+        pass
+    midnight = datetime.fromisoformat(today).replace(tzinfo=timezone.utc)
+    found = open_at_midnight(positions, midnight, magic)
+    if found:
+        names = ", ".join(f"{p['symbol']} #{p['ticket']}{'' if p['bot'] else ' (manual)'}" for p in found)
+        emit("system", code="OPEN_AT_MIDNIGHT", positions=found,
+             reason=f"{len(found)} position{'s' if len(found) > 1 else ''} open at 00:00 UTC: {names}")
+        log.warning(f"OPEN AT 00:00 UTC: {names}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"date": today, "open": [p["ticket"] for p in found]}), encoding="utf-8")
+    return found

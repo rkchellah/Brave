@@ -3,9 +3,9 @@ version.py — the strategy version fingerprint (step 8b, D18).
 
 The fingerprint is a short hash of everything that decides which trades are
 taken and how they end: the strategy's name and parameters, the exit rules
-(D30: session close, news exit) and the UK entry windows (D31). Guardrails and
-risk per trade are not in it: they protect the account, they don't define the
-strategy.
+(D30: session close, news exit), the UK entry windows (D31), and (owner,
+2026-12-14) the guardrail values and risk per trade (D32): a different risk or
+limit changes the results, so it is a different version.
 
 logs/<account>/versions.json remembers each STRATEGY_VERSION's fingerprint,
 first start and balance at that start. If the rules change but the version
@@ -21,7 +21,8 @@ from pathlib import Path
 
 import exits
 import sessions
-from config import LOG_DIR
+from config import LOG_DIR, MAX_OPEN_TOTAL, RISK_PER_TRADE_PCT
+from guardrails import Limits, limits_dict
 from strategy import Strategy
 
 VERSIONS_PATH = Path(LOG_DIR) / "versions.json"
@@ -38,10 +39,17 @@ def exit_rules() -> dict:
             "news_exit_min": exits.NEWS_EXIT_MIN}
 
 
+def risk_rules(limits: Limits | None = None) -> dict:
+    """Risk per trade and every guardrail value (D32)."""
+    return {"risk_per_trade_pct": RISK_PER_TRADE_PCT, "max_open_total": MAX_OPEN_TOTAL,
+            **limits_dict(limits)}
+
+
 def payload() -> dict:
     return {"strategy": Strategy.describe(),
             "exit_rules": exit_rules(),
-            "entry_windows_uk": [[s.strftime("%H:%M"), e.strftime("%H:%M")] for s, e, _ in sessions.WINDOWS]}
+            "entry_windows_uk": [[s.strftime("%H:%M"), e.strftime("%H:%M")] for s, e, _ in sessions.WINDOWS],
+            "risk": risk_rules()}
 
 
 def fingerprint(data: dict | None = None) -> str:

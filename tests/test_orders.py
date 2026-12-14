@@ -19,6 +19,13 @@ SIGNAL = {"direction": "BUY", "entry_price": 1.08400, "suggested_sl": 1.08310,
           "zone": {"timeframe": "M5", "near": 1.08400, "far": 1.08320}}
 
 
+
+@pytest.fixture(autouse=True)
+def trading_allowed(monkeypatch):
+    """These tests send orders: observe-only (default ON) is switched off here, and tested on its own."""
+    import trade_executor as _te
+    monkeypatch.setattr(_te, "OBSERVE_ONLY", False)
+
 def order(direction="BUY", far=1.08320, expires="2026-12-14T17:00:00+00:00"):
     return {"direction": direction, "zone": {"timeframe": "M5", "near": 1.084, "far": far},
             "expires_at": expires}

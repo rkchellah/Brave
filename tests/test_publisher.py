@@ -63,7 +63,7 @@ def check(node: dict, contract: set[str]):
 def test_bot_status_matches_contract():
     account = SimpleNamespace(balance=106.62, equity=106.99, profit=0.37, leverage=100, currency="USD")
     node = pub.bot_status_node(
-        online=True, bot_version="Brave v4.0",
+        online=True, bot_version="Brave v4.0", observe_only=True,
         control_state={"halted": False, "last_command": {"action": "start", "issued_at": "x",
                                                          "outcome": "started", "handled_at": "y"}},
         trading_active=True, markets_open=8, session=sessions.session_status(NOW),

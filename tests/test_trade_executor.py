@@ -11,6 +11,13 @@ SIGNAL = {"direction": "BUY", "entry_price": 1.10000, "suggested_sl": 1.09800,
           "suggested_tp": 1.10300, "signal_id": "abc123", "strategy_name": "TEST"}
 
 
+
+@pytest.fixture(autouse=True)
+def trading_allowed(monkeypatch):
+    """These tests send orders: observe-only (default ON) is switched off here, and tested on its own."""
+    import trade_executor as _te
+    monkeypatch.setattr(_te, "OBSERVE_ONLY", False)
+
 def eurusd_info(**overrides):
     fields = dict(visible=True, trade_mode=4, digits=5, point=0.00001,
                   trade_tick_size=0.00001, trade_tick_value=1.0, trade_tick_value_loss=1.0,
@@ -91,3 +98,45 @@ def test_lot_is_capped_by_lot_size(monkeypatch):
     lot = trade_executor.calculate_lot("EURUSD", 1.10000, 1.09800, eurusd_info(),
                                        make_account(balance=10_000.0))
     assert lot == pytest.approx(0.01)
+
+
+# ── D32 sizing: round down; below the minimum lot = skip ──────────────
+def test_lot_rounds_down_never_up(monkeypatch):
+    # $100 risk / $200 per lot... with $3,990 balance at 1%: $39.90 / $200 = 0.1995 → 0.19, not 0.20
+    monkeypatch.setattr(trade_executor, "LOT_SIZE", 100.0)
+    monkeypatch.setattr(trade_executor, "RISK_PER_TRADE_PCT", 0.01)
+    lot = trade_executor.calculate_lot("EURUSD", 1.10000, 1.09800, eurusd_info(),
+                                       make_account(balance=3_990.0))
+    assert lot == pytest.approx(0.19)
+
+
+def test_exact_step_survives_float_error(monkeypatch):
+    # $6 risk / $200 per lot = 0.03 exactly; float division gives 2.9999… steps
+    monkeypatch.setattr(trade_executor, "LOT_SIZE", 100.0)
+    monkeypatch.setattr(trade_executor, "RISK_PER_TRADE_PCT", 0.005)
+    lot = trade_executor.calculate_lot("EURUSD", 1.10000, 1.09800, eurusd_info(),
+                                       make_account(balance=1_200.0))
+    assert lot == pytest.approx(0.03)
+
+
+def test_min_lot_exceeding_risk_is_a_skip(monkeypatch):
+    # 0.5% of $107 = $0.535; a 20-pip stop costs $2 at 0.01 lot → 0.0027 lots → skip, never 0.01
+    monkeypatch.setattr(trade_executor, "RISK_PER_TRADE_PCT", 0.005)
+    with pytest.raises(trade_executor.ExecutionError, match="min lot exceeds risk"):
+        trade_executor.calculate_lot("EURUSD", 1.10000, 1.09800, eurusd_info(),
+                                     make_account(balance=107.0))
+
+
+def test_observe_only_refuses_at_the_last_gate(mt5, market, monkeypatch):
+    monkeypatch.setattr(trade_executor, "OBSERVE_ONLY", True)
+    mt5.account_info = lambda: make_account(mode=0)
+    result = trade_executor.place_order("EURUSD", SIGNAL, {})
+    assert result["ok"] is False and "observe-only" in result["error"]
+    assert market == [], "order_send must not be called"
+
+
+def test_baseline_refused_on_ecn_at_the_last_gate(mt5, market):
+    mt5.account_info = lambda: make_account(mode=0, server="RoboForex-ECN")
+    result = trade_executor.place_order("EURUSD", SIGNAL, {})
+    assert result["ok"] is False and "ECN" in result["error"]
+    assert market == []

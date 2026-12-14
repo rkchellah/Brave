@@ -23,12 +23,13 @@ goes through that one module so path anchoring and failure handling are shared.
 """
 
 import logging
+import math
 
 import MetaTrader5 as mt5
 
-from config import LOT_SIZE, RISK_PER_TRADE_PCT
+from config import LOT_SIZE, OBSERVE_ONLY, RISK_PER_TRADE_PCT
 from guardrails import spread_check
-from safety import LiveAccountError, require_demo
+from safety import LiveAccountError, entry_refusal, require_demo
 from trade_logger import log_execution
 
 log = logging.getLogger(__name__)
@@ -121,13 +122,17 @@ def calculate_lot(symbol: str, entry: float, sl: float, info, account) -> float:
     vmin = getattr(info, "volume_min", 0.01) or 0.01
     vmax = getattr(info, "volume_max", 100.0) or 100.0
 
-    lot = round(lot / step) * step
-    lot = max(vmin, min(lot, vmax, LOT_SIZE))
-    # Re-round after clamping so the value still lands on a valid step
-    lot = round(round(lot / step) * step, 8)
+    # D32: round DOWN to the volume step (a small epsilon absorbs float error such as
+    # 0.03/0.01 = 2.9999999); never round up past the risk budget.
+    lot = math.floor(lot / step + 1e-9) * step
+    lot = round(min(lot, vmax, LOT_SIZE), 8)
+    lot = round(math.floor(lot / step + 1e-9) * step, 8)
 
     if lot < vmin:
-        raise ExecutionError(f"[{symbol}] Risk budget too small for broker minimum lot ({vmin})")
+        # D32: "below 0.01 = skip" — the broker's minimum would risk more than the budget
+        raise ExecutionError(f"[{symbol}] MIN_LOT_EXCEEDS_RISK: min lot exceeds risk — "
+                             f"{RISK_PER_TRADE_PCT:.1%} risk sizes {risk_amount / loss_per_lot:.4f} lots, "
+                             f"broker minimum is {vmin}")
 
     return lot
 
@@ -163,6 +168,14 @@ def _filling_modes(info) -> list[int]:
     return modes
 
 
+def _refuse_entry(symbol: str, account) -> None:
+    """Observe-only mode and the 1.0-baseline-on-ECN rule, at the last gate before order_send."""
+    from strategy import STRATEGY_VERSION   # local: strategy imports this module
+    reason = entry_refusal(account, STRATEGY_VERSION, OBSERVE_ONLY)
+    if reason:
+        raise ExecutionError(f"[{symbol}] ORDER REFUSED — {reason}")
+
+
 def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave") -> dict:
     """
     Place a market order for a validated signal.
@@ -192,6 +205,7 @@ def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave")
             require_demo(account)
         except LiveAccountError as e:
             raise ExecutionError(f"[{symbol}] ORDER REFUSED — {e}") from e
+        _refuse_entry(symbol, account)
         if not account.trade_allowed:
             raise ExecutionError(f"[{symbol}] Trading not allowed on this account")
 
@@ -290,6 +304,7 @@ def place_limit(symbol: str, signal: dict, comment: str = "Brave") -> dict:
             require_demo(account)
         except LiveAccountError as e:
             raise ExecutionError(f"[{symbol}] ORDER REFUSED — {e}") from e
+        _refuse_entry(symbol, account)
         if not account.trade_allowed:
             raise ExecutionError(f"[{symbol}] Trading not allowed on this account")
         tick = mt5.symbol_info_tick(symbol)

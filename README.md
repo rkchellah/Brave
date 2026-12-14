@@ -143,7 +143,8 @@ Resolution order: environment variable → `.env` → `config.py` default.
 | `SYMBOLS` | `ALL` | Every forex pair on the account, or a comma list |
 | `LOT_SIZE` | 0.01 | Absolute lot ceiling per order. Risk-based sizing is clamped to it, so on a small account most trades are 0.01 lots and risk less than 1% |
 | `RISK_PER_TRADE_PCT` | 0.005 | Risk per trade before the ceiling (D16) |
-| `MAX_TRADES` | 1 | Open trades per pair |
+| `PAIR_COOLDOWN_MIN` | 15 | D32: no new entry on a pair this long after the bot's last entry there. One position or pending order per pair is fixed (D32), not a setting |
+| `OBSERVE_ONLY` | true | Exits, order management and publishing run; no strategy is called and no order is sent. Stays on until strategy v1. The 1.0-baseline strategy refuses to trade on an ECN account either way |
 | `MAX_OPEN_TOTAL` | 5 | Open trades across the account. Many pairs share a currency |
 | `DAILY_LOSS_LIMIT_PCT` / `MAX_DRAWDOWN_PCT` | 0.03 / 0.10 | Guardrails, see above |
 | `MAX_TRADES_PER_HOUR` / `LOSS_STREAK_LIMIT` / `LOSS_STREAK_PAUSE_MIN` | 6 / 4 / 60 | Guardrails |
@@ -152,24 +153,13 @@ Resolution order: environment variable → `.env` → `config.py` default.
 
 ## Firebase (for the mobile app)
 
-The bot writes under `users/{USER_ID}/`. The app reads it, and writes only `commands`:
-
-| Node | Content |
-|---|---|
-| `bot_status` | balance, equity, profit, open_positions, session_pnl(_pct), is_running (= not halted), halted, halt_reason, halted_at, bot_online, trading_active, paused_reason (the blocking guardrail code, or null), guardrails (live counters and limits: daily_loss_pct, drawdown_pct, trades_this_hour, losses_in_a_row, loss_pause_until, blocked_code, blocked_reason …), active_strategy, last_cycle_at, last_cycle_secs |
-| `pair_performance` | `pairs/{key}`: symbol, status, verdict (collecting / passing / disabled), trades, wins, win_rate, expectancy_r, profit_factor, total_r, pnl, reason, since |
-| `news` | `calendar`: ok, events_today[] (time, currency, title, window_start, window_end, in_blackout, done), next_blackout, pause_before_min, pause_after_min. `headlines`: ok, source, by_currency/{CCY}: keywords[], count_today, headlines[] (headline, source, url, datetime). Updated every 5 minutes |
-| `alerts/{push_id}` | alert_type: TRADE_EXECUTED, TRADE_CLOSED (exit_reason, pnl, r_multiple), EXECUTION_FAILED, SETUP_BLOCKED (blocked_by news/risk, reason), PAIR_DISABLED, GUARDRAIL (code, reason), GUARDRAIL_CLEARED, AUTOTRADING_DISABLED, EMERGENCY_STOP, APP_START, LIVE_ACCOUNT_REFUSED |
-| `strategy` | name, version, params, pruning thresholds, risk and guardrail limits |
-| `health` | mt5_connected, terminal_autotrading_enabled, account_trade_allowed, account_mode (DEMO / CONTEST / REAL / UNKNOWN), halted, universe_size, active_pairs, status (HEALTHY needs DEMO) |
-| `market_status` | per-symbol OPEN / CLOSED, open_count, total |
-| `commands` | `{action: "stop" \| "start", timestamp: ISO-8601}`. The only thing the app writes; the database rules reject anything else |
-
-`{key}` is the symbol with `. $ # [ ] /` replaced by `_` (Firebase key rules), so `EURUSD.r` becomes `EURUSD_r`.
-
-The v3 nodes `pending_signals`, `brave_config`, `bot_config` and `mt5_config`, and v4's `news_analysis` (DeepSeek verdicts, removed in D24), are no longer used. `python src/bot.py --cleanup-firebase` deletes them, including the plaintext broker password `mt5_config` used to hold.
-
-This table is the current state, not the final contract. Step 9 of the build order defines the contract for the redesigned app.
+The bot writes under `users/{USER_ID}/accounts/{MT5_LOGIN}/` (D35) exactly what
+[docs/firebase-contract.md](docs/firebase-contract.md) lists: `bot_status`,
+`guardrails`, `stats`, `trades`, `orders`, `activity`, `news`, `health`,
+`strategy` (`src/publisher.py`; `tests/test_publisher.py` checks each node
+against the contract). The app writes only `commands`. The older nodes
+(`alerts`, `market_status`, `pair_performance` and the v3 ones) are no longer
+written; `python src/bot.py --cleanup-firebase` deletes them.
 
 ## Known limitations
 

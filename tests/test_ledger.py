@@ -25,7 +25,8 @@ def test_close_from_deals_counts_commission_on_both_deals_and_swap():
     assert c["profit"] == 1.30 and c["commission"] == -0.06 and c["swap"] == -0.02
     assert c["net"] == 1.22 and c["costs"] == 0.08
     assert c["exit_price"] == 1.0856 and c["deal_reason"] == 5
-    assert c["closed_at"] == datetime.fromtimestamp(200, UTC).isoformat()
+    import servertime
+    assert c["closed_at"] == servertime.to_utc(200).isoformat()
 
 
 def test_close_from_deals_none_while_open():
@@ -146,3 +147,23 @@ def test_register_refuses_changed_rules_without_new_version(tmp_path):
     with pytest.raises(version.FingerprintMismatch):
         version.register("1", 100.0, path=path, fp="bbbbbb")
     assert version.register("2", 99.0, path=path, fp="bbbbbb")["fingerprint"] == "bbbbbb"
+
+
+@pytest.mark.parametrize("name,value", [("RISK_PER_TRADE_PCT", 0.01), ("MAX_OPEN_TOTAL", 3)])
+def test_fingerprint_includes_risk(monkeypatch, name, value):
+    base = version.fingerprint()
+    monkeypatch.setattr(version, name, value)
+    assert version.fingerprint() != base
+
+
+@pytest.mark.parametrize("field,value", [("daily_loss_pct", 0.02), ("max_drawdown_pct", 0.2),
+                                         ("max_trades_per_hour", 3), ("loss_streak_limit", 5),
+                                         ("loss_streak_pause_min", 30), ("max_spread_pips", 2.0),
+                                         ("min_tp_spread_ratio", 3.0), ("pair_cooldown_min", 5)])
+def test_fingerprint_includes_every_guardrail(monkeypatch, field, value):
+    import dataclasses
+    import guardrails
+    base = version.fingerprint()
+    changed = dataclasses.replace(guardrails.Limits(), **{field: value})
+    monkeypatch.setattr(version, "limits_dict", lambda limits=None: dataclasses.asdict(changed))
+    assert version.fingerprint() != base

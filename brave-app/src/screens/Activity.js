@@ -13,6 +13,8 @@ const GROUP = {
   order_placed: 'trades', order_cancelled: 'trades',
   setup_blocked: 'skipped', guardrail_on: 'guards', guardrail_off: 'guards',
 };
+// A position still open at 00:00 UTC is shown with the guardrails (it shifts the daily baseline)
+const groupOf = (e) => (e.type === 'system' && e.code === 'OPEN_AT_MIDNIGHT' ? 'guards' : GROUP[e.type]);
 const side = (dir) => (dir === 'BUY' ? 'buy' : 'sell');
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -48,7 +50,8 @@ function describe(e, target) {
         dot: colors.pill, sub: `${e.action.toUpperCase()} pressed${e.source === 'app' ? ' by you' : ''} · ${e.outcome}` };
     case 'system':
       return { title: { BOT_STARTED: 'Bot started', BOT_STOPPED: 'Bot shut down', AUTOTRADING_OFF: 'AutoTrading off',
-        LIVE_ACCOUNT_REFUSED: 'Live account refused' }[e.code] ?? e.code, dot: colors.pill, sub: e.reason };
+        LIVE_ACCOUNT_REFUSED: 'Live account refused', OPEN_AT_MIDNIGHT: 'Position open at 00:00 UTC' }[e.code] ?? e.code,
+        dot: e.code === 'OPEN_AT_MIDNIGHT' ? colors.red : colors.pill, sub: e.reason };
     default:
       return { title: e.type, dot: colors.faint, sub: '' };
   }
@@ -58,7 +61,7 @@ export default function Activity({ d, now }) {
   const [filter, setFilter] = useState('all');
   const target = d.stats.version.trades_target;
   const events = Object.values(d.activity || {})
-    .filter((e) => filter === 'all' || GROUP[e.type] === filter)
+    .filter((e) => filter === 'all' || groupOf(e) === filter)
     .sort((a, b) => b.at.localeCompare(a.at));
   const groups = [];
   for (const e of events) {

@@ -13,6 +13,12 @@ guardrails.py — the owner's account-level limits (D16). Replaces risk.py.
                     last loss. The count starts again after each pause.
     trades/hour     MAX_TRADES_PER_HOUR filled trades in the last rolling
                     60 minutes → no new trades until the oldest drops out.
+    one per pair    D32: no new entry while the pair has an open position or
+                    a pending order (MAX_POSITIONS_PER_PAIR = 1, fixed).
+    pair cooldown   D32: no new entry on a pair for PAIR_COOLDOWN_MIN minutes
+                    after the bot's last entry there (a fill, market or limit).
+                    Entry times come from MT5 deal history (bot's magic) and
+                    the local trade log, whichever is later. See check_pair().
     spread          at signal and again right before order_send: spread
                     <= MAX_SPREAD_PIPS, and the TP distance >= MIN_TP_SPREAD_RATIO
                     × the spread. See spread_check().
@@ -55,6 +61,7 @@ from config import (
     MAX_SPREAD_PIPS,
     MAX_TRADES_PER_HOUR,
     MIN_TP_SPREAD_RATIO,
+    PAIR_COOLDOWN_MIN,
 )
 from trade_logger import trade_log_rows
 
@@ -69,6 +76,10 @@ LOSS_STREAK_PAUSE   = "LOSS_STREAK_PAUSE"
 HOURLY_LIMIT        = "HOURLY_LIMIT"
 STATE_UNREADABLE    = "STATE_UNREADABLE"
 TRADE_LOG_UNREADABLE = "TRADE_LOG_UNREADABLE"
+PAIR_OPEN           = "PAIR_OPEN"
+PAIR_COOLDOWN       = "PAIR_COOLDOWN"
+MIN_LOT_EXCEEDS_RISK = "MIN_LOT_EXCEEDS_RISK"
+MAX_POSITIONS_PER_PAIR = 1   # D32, not configurable
 NO_ACCOUNT          = "NO_ACCOUNT"
 HALT_CODES = frozenset({DRAWDOWN_HALT, DAILY_LOSS})
 
@@ -82,6 +93,8 @@ class Limits:
     loss_streak_pause_min: int   = LOSS_STREAK_PAUSE_MIN
     max_spread_pips:       float = MAX_SPREAD_PIPS
     min_tp_spread_ratio:   float = MIN_TP_SPREAD_RATIO
+    max_positions_per_pair: int  = MAX_POSITIONS_PER_PAIR
+    pair_cooldown_min:     int   = PAIR_COOLDOWN_MIN
 
 
 @dataclass(frozen=True)
@@ -141,16 +154,18 @@ def rebuild_day_start(balance_now: float, deals_since_midnight: Iterable,
 def day_start_from_mt5(midnight: datetime, now: datetime) -> tuple[float, str] | None:
     """Read today's deals and open positions from MT5 and rebuild the 00:00 balance."""
     import MetaTrader5 as mt5   # local: guardrails' pure logic stays importable without MT5
+    from servertime import to_utc
     account = mt5.account_info()
-    deals = mt5.history_deals_get(midnight, now + timedelta(minutes=1))
+    # MT5 deal times are server time: ask for a wide window, then filter in UTC
+    deals = mt5.history_deals_get(midnight - timedelta(days=1), now + timedelta(days=1))
     if account is None or deals is None:
         return None
-    deals = [d for d in deals if datetime.fromtimestamp(d.time, timezone.utc) >= midnight]
+    deals = [d for d in deals if midnight <= to_utc(d.time) <= now]
     opened_today = {d.position_id for d in deals if d.entry == mt5.DEAL_ENTRY_IN}
     crossing = {d.position_id for d in deals
                 if d.entry != mt5.DEAL_ENTRY_IN and d.position_id and d.position_id not in opened_today}
     for p in mt5.positions_get() or ():
-        if datetime.fromtimestamp(p.time, timezone.utc) < midnight:
+        if to_utc(p.time) < midnight:
             crossing.add(p.ticket)
     return rebuild_day_start(account.balance, deals, len(crossing))
 
@@ -330,8 +345,40 @@ class Guardrails:
             "loss_pause_until":      pause if pause and _parse_ts(pause) > now else None,
             "max_spread_pips":       self.limits.max_spread_pips,
             "min_tp_spread_ratio":   self.limits.min_tp_spread_ratio,
+            "max_positions_per_pair": self.limits.max_positions_per_pair,
+            "cooldown_min":          self.limits.pair_cooldown_min,
             "strategy":              self.tag,
         }
+
+    # ── Per pair (D32) ────────────────────────────────────────────────
+    def last_entry_from_log(self, symbol: str) -> datetime | None:
+        """The latest filled entry on `symbol` in the local trade log."""
+        latest = None
+        for r in self.trade_rows() or []:
+            if str(r.get("symbol", "")).strip() != symbol:
+                continue
+            if str(r.get("outcome", "")).strip() != "EXECUTED":   # a limit fill rewrites timestamp
+                continue
+            t = _parse_ts(r.get("timestamp"))
+            if t is not None and (latest is None or t > latest):
+                latest = t
+        return latest
+
+    def check_pair(self, symbol: str, open_on_pair: int, last_entry: datetime | None,
+                   now: datetime | None = None) -> Verdict:
+        """D32: one position or pending order per pair; cooldown after an entry."""
+        now = now or _utcnow()
+        if open_on_pair >= self.limits.max_positions_per_pair:
+            return Verdict(False, PAIR_OPEN,
+                           f"{symbol} already has {open_on_pair} open position/order "
+                           f"(limit {self.limits.max_positions_per_pair} per pair)")
+        until = cooldown_until(last_entry, self.limits.pair_cooldown_min)
+        if until is not None and now < until:
+            return Verdict(False, PAIR_COOLDOWN,
+                           f"{symbol} entered at {last_entry.strftime('%H:%M')} UTC — "
+                           f"{self.limits.pair_cooldown_min}-min cooldown until "
+                           f"{until.strftime('%H:%M')} UTC")
+        return OK
 
     # ── Internals ─────────────────────────────────────────────────────
     def _daily_loss_pct(self, account) -> float | None:
@@ -389,6 +436,27 @@ class Guardrails:
             if t is not None and start < t <= now:
                 times.append(t)
         return times
+
+
+def cooldown_until(last_entry: datetime | None, minutes: int) -> datetime | None:
+    return None if last_entry is None or minutes <= 0 else last_entry + timedelta(minutes=minutes)
+
+
+def last_entry_from_mt5(symbol: str, magic: int, now: datetime, minutes: int) -> datetime | None:
+    """The bot's latest entry deal on `symbol` within the cooldown window (MT5 times are server time)."""
+    import MetaTrader5 as mt5   # local: pure logic stays importable without MT5
+    from servertime import to_utc
+    deals = mt5.history_deals_get(now - timedelta(days=1), now + timedelta(days=1), group=f"*{symbol}*")
+    latest = None
+    for d in deals or ():
+        if getattr(d, "symbol", "") != symbol or getattr(d, "magic", None) != magic:
+            continue
+        if getattr(d, "entry", None) != getattr(mt5, "DEAL_ENTRY_IN", 0):
+            continue
+        t = to_utc(d.time)
+        if t <= now and (latest is None or t > latest):
+            latest = t
+    return latest
 
 
 # ── Spread ────────────────────────────────────────────────────────────

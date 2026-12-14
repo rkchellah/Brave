@@ -63,12 +63,14 @@ def account_node(account, login: int, server: str, account_type: str, mode: str,
     }
 
 
-def bot_status_node(*, online: bool, bot_version: str, control_state: dict, trading_active: bool,
+def bot_status_node(*, online: bool, bot_version: str, observe_only: bool, control_state: dict,
+                    trading_active: bool,
                     markets_open: int, session: dict, account: dict | None,
                     last_cycle_at: str | None) -> dict:
     return {
         "heartbeat_at": SERVER_TIMESTAMP, "bot_online": online, "bot_version": bot_version,
-        "contract_version": CONTRACT_VERSION, "control": control_node(control_state),
+        "contract_version": CONTRACT_VERSION, "observe_only": observe_only,
+        "control": control_node(control_state),
         "trading_active": trading_active, "markets_open": markets_open, "session": session,
         "account": account, "last_cycle_at": last_cycle_at,
     }
@@ -93,6 +95,8 @@ def guardrails_node(status: dict, now: datetime) -> dict:
         "loss_pause_until": status.get("loss_pause_until"),
         "max_spread_pips": status.get("max_spread_pips"),
         "min_tp_spread_ratio": status.get("min_tp_spread_ratio"),
+        "max_positions_per_pair": status.get("max_positions_per_pair"),
+        "cooldown_min": status.get("cooldown_min"),
         "updated_at": now.isoformat(),
     }
 

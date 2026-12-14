@@ -50,11 +50,12 @@ Written every **10 s** (heartbeat), and immediately when the control state chang
 | `bot_online` | bool | `false` is written on a clean shutdown, so the app shows offline at once | ✅ |
 | `bot_version` | string | `"Brave v4.0"` | ✅ |
 | `contract_version` | string | `"1"`. The app shows a warning if it doesn't match the version it was built for | 9 |
+| `observe_only` | bool | `true`: the bot runs exits, order management and publishing but calls no strategy and sends no new orders (config `OBSERVE_ONLY`, default on until strategy v1). Home shows "Observing · no new trades" | 9 |
 | `control.state` | `"running"` \| `"stopped"` | The manual stop only (D22). Guardrails are separate | ✅ (`halted`) |
 | `control.stopped_by` | `"app"` \| `"terminal"` \| null | | 9 (in `control.json`, not published) |
 | `control.stopped_at` | ISO \| null | | ✅ |
 | `control.last_command` | object \| null | `{action, issued_at, outcome, handled_at}`: the last app command the bot handled. `outcome` is one of `halted`, `started`, `already_halted`, `already_running`, `ignored_stale`, `ignored_invalid`, `ignored_unknown` | 9 |
-| `trading_active` | bool | `control.state == running`, no guardrail blocking, and at least one market open | ✅ |
+| `trading_active` | bool | `control.state == running`, not `observe_only`, no guardrail blocking, the UK entry window open, and at least one market open | ✅ |
 | `markets_open` | int | Pairs with a fresh tick | ✅ (`open_markets`) |
 | `account.mode` | `"DEMO"` | Always DEMO; the bot refuses anything else | ✅ (`health`) |
 | `account.login` | int | MT5 account number (D35). The app shows it **masked**: "••••2577" | 9 |
@@ -96,6 +97,8 @@ Written every M1 bar (also while stopped) and immediately on any change. Today t
 | `losses_in_a_row` / `loss_streak_limit` | int | / 4 | ✅ |
 | `loss_pause_until` | ISO \| null | | ✅ |
 | `max_spread_pips` / `min_tp_spread_ratio` | number | 1.5 / 4 | ✅ |
+| `max_positions_per_pair` | int | D32: 1. A pair with an open position or a pending order takes no new entry (skip reason `PAIR_OPEN`) | 9 |
+| `cooldown_min` | int | D32: 15. No new entry on a pair for this many minutes after the bot's last entry there (skip reason `PAIR_COOLDOWN`). Status shows "Pair cooldown 15 min after an entry" | 9 |
 | `updated_at` | ISO | | 9 |
 
 ### `stats`: version test and today, written by the bot
@@ -215,7 +218,7 @@ they apply.
 | `guardrail_on` | `code`, `reason`, `until` | "Paused 60 minutes · 4 losses in a row" (Guards) | ✅ (`GUARDRAIL`) |
 | `guardrail_off` | `code` | "Daily loss limit lifted" (Guards) | ✅ (`GUARDRAIL_CLEARED`) |
 | `control` | `action` (`stop`\|`start`), `source` (`app`\|`terminal`), `outcome`, `issued_at` | "Stopped from app · STOP pressed by you" (All only) | 9 (`EMERGENCY_STOP`, `APP_START`; terminal commands not pushed yet) |
-| `system` | `code` (`BOT_STARTED`, `BOT_STOPPED`, `AUTOTRADING_OFF`, `LIVE_ACCOUNT_REFUSED`), `reason` | (All only) | ✅ partly |
+| `system` | `code` (`BOT_STARTED`, `BOT_STOPPED`, `AUTOTRADING_OFF`, `LIVE_ACCOUNT_REFUSED`, `OPEN_AT_MIDNIGHT`), `reason`; `OPEN_AT_MIDNIGHT` also has `positions` (`[{ticket, symbol, direction, opened_at, bot}]`) | (All only; `OPEN_AT_MIDNIGHT` in red, also under Guards) | ✅ partly |
 
 Only setups that formed and were then blocked are published (D26); bars with no setup are not.
 

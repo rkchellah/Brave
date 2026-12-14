@@ -59,7 +59,7 @@ def bot(monkeypatch, tmp_path):
 
 def stub_loop_parts(b, monkeypatch):
     for name in ("_update_fast_status", "_reconcile_closed_trades", "_refresh_universe", "_run_cycle",
-                 "_run_exits", "_manage_orders",
+                 "_run_exits", "_manage_orders", "_check_midnight",
                  "_observe_equity", "_publish_news", "_watch_guardrails"):
         monkeypatch.setattr(b, name, (lambda n: lambda *a, **k: b.calls.append(n))(name), raising=False)
 
@@ -237,7 +237,8 @@ def test_reconcile_closes_ledger_trade_with_d25_costs_and_bot_reason(bot, mt5, t
     act = tmp_path / "activity.jsonl"
     monkeypatch.setattr(activity, "ACTIVITY_PATH", act)
     mt5.positions_get = lambda **k: []
-    t_close = int(datetime(2026, 12, 14, 17, 0, tzinfo=timezone.utc).timestamp())
+    import servertime
+    t_close = servertime.to_server_epoch(datetime(2026, 12, 14, 17, 0, tzinfo=timezone.utc))
     mt5.history_deals_get = lambda **k: [
         SimpleNamespace(entry=0, profit=0, commission=-0.03, swap=0, fee=0, price=1.084, time=t_close - 3600, reason=3),
         SimpleNamespace(entry=1, profit=0.45, commission=-0.03, swap=0, fee=0, price=1.08445, time=t_close, reason=3),
@@ -253,7 +254,9 @@ def test_reconcile_closes_ledger_trade_with_d25_costs_and_bot_reason(bot, mt5, t
 
 
 # ── Step 9: one publish pass writes every contract node ───────────────
-def test_publish_state_writes_all_nodes(bot, mt5, tmp_path):
+def test_publish_state_writes_all_nodes(bot, mt5, tmp_path, monkeypatch):
+    import bot as bot_module
+    monkeypatch.setattr(bot_module, "OBSERVE_ONLY", False)
     import ledger
     import orders
     import publisher as pub
@@ -282,3 +285,58 @@ def test_publish_state_writes_all_nodes(bot, mt5, tmp_path):
     assert status["account"]["type"] == "ECN" and status["account"]["login"] == 12345678
     assert status["session"]["name"] == "UK afternoon" and status["trading_active"] is True
     assert written["stats"]["version"]["verdict"] == "collecting"
+
+
+def test_observe_only_publishes_but_never_trades(bot, mt5, tmp_path, monkeypatch):
+    import bot as bot_module
+    import publisher as pub
+    monkeypatch.setattr(bot_module, "OBSERVE_ONLY", True)
+    called = []
+    monkeypatch.setattr(bot_module, "run_pipeline", lambda *a, **k: called.append(a) or {})
+    monkeypatch.setattr(bot_module.sessions, "in_entry_window", lambda now: True)
+    bot._open_markets = lambda: ["EURUSD"]
+    mt5.account_info = lambda: make_account(server="RoboForex-ECN")
+    bot._run_cycle()
+    assert called == [], "observe-only must not call the strategy"
+    assert bot.status["trading_active"] is False
+
+
+# ── 1.0-baseline never trades on ECN (owner, 2026-12-14) ──────────────
+def test_entry_refusal_rules():
+    from safety import entry_refusal
+    ecn, pro = SimpleNamespace(server="RoboForex-ECN"), SimpleNamespace(server="RoboForex-Pro")
+    assert "observe-only" in entry_refusal(pro, "2", True)
+    assert "ECN" in entry_refusal(ecn, "1.0-baseline", False)
+    assert entry_refusal(pro, "1.0-baseline", False) is None
+    assert entry_refusal(ecn, "1", False) is None
+
+
+# ── Positions open at 00:00 UTC ───────────────────────────────────────
+def _pos(ticket, opened_utc, magic=234000, symbol="EURUSD"):
+    import servertime
+    return SimpleNamespace(ticket=ticket, symbol=symbol, type=0, magic=magic,
+                           time=servertime.to_server_epoch(opened_utc))
+
+
+def test_midnight_alert_once_a_day(tmp_path):
+    import exits
+    path, got = tmp_path / "m.json", []
+    emit = lambda t, **f: got.append((t, f))
+    now = datetime(2026, 12, 15, 0, 0, 30, tzinfo=timezone.utc)
+    positions = [_pos(1, datetime(2026, 12, 14, 16, 0, tzinfo=timezone.utc)),
+                 _pos(2, datetime(2026, 12, 14, 23, 30, tzinfo=timezone.utc), magic=0, symbol="GBPUSD"),
+                 _pos(3, datetime(2026, 12, 15, 0, 0, 10, tzinfo=timezone.utc))]
+    found = exits.check_midnight(positions, now, 234000, emit, path)
+    assert [p["ticket"] for p in found] == [1, 2]
+    assert got[0][0] == "system" and got[0][1]["code"] == "OPEN_AT_MIDNIGHT"
+    assert "GBPUSD #2 (manual)" in got[0][1]["reason"]
+    assert exits.check_midnight(positions, now, 234000, emit, path) is None and len(got) == 1
+
+
+def test_no_alert_when_flat_at_midnight(tmp_path):
+    import exits
+    got = []
+    now = datetime(2026, 12, 15, 0, 1, tzinfo=timezone.utc)
+    later = [_pos(3, datetime(2026, 12, 15, 0, 0, 30, tzinfo=timezone.utc))]
+    assert exits.check_midnight(later, now, 234000, lambda *a, **k: got.append(a), tmp_path / "m.json") == []
+    assert got == []

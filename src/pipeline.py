@@ -41,7 +41,9 @@ import MetaTrader5 as mt5
 
 import activity
 
-from config import MAX_OPEN_TOTAL, MAX_TRADES
+from config import MAX_OPEN_TOTAL
+from guardrails import last_entry_from_mt5
+from trade_executor import MAGIC_NUMBER
 from guardrails import spread_check
 from news_filter import CALENDAR_DOWN, CLEAR
 from safety import account_mode, is_demo
@@ -138,11 +140,22 @@ def node_risk_check(state: BraveState) -> BraveState:
     signal = state["signal"]
 
     try:
-        # Positions AND pending orders, or one setup stacks an order per cycle
-        max_trades = int(config.get("max_trades", MAX_TRADES) or MAX_TRADES)
-        open_here  = len(mt5.positions_get(symbol=symbol) or ()) + len(mt5.orders_get(symbol=symbol) or ())
-        if open_here >= max_trades:
-            return _risk_fail(state, f"Max trades ({max_trades}) already open on {symbol}")
+        guards = state.get("guardrails")
+        if guards is None:
+            return _risk_fail(state, "Guardrails not available")
+
+        # D32: one position or pending order per pair, and a cooldown after an entry
+        open_here = len(mt5.positions_get(symbol=symbol) or ()) + len(mt5.orders_get(symbol=symbol) or ())
+        now = datetime.now(timezone.utc)
+        entries = [guards.last_entry_from_log(symbol)]
+        try:
+            entries.append(last_entry_from_mt5(symbol, MAGIC_NUMBER, now, guards.limits.pair_cooldown_min))
+        except Exception as e:
+            log.warning(f"[RISK_CHECK] {symbol}: deal history unreadable ({e}) — cooldown from the trade log")
+        entries = [t for t in entries if t is not None]
+        verdict = guards.check_pair(symbol, open_here, max(entries) if entries else None, now)
+        if not verdict.ok:
+            return _risk_fail(state, f"{verdict.code}: {verdict.reason}")
 
         max_total  = int(config.get("max_open_total", MAX_OPEN_TOTAL) or MAX_OPEN_TOTAL)
         open_total = len(mt5.positions_get() or ()) + len(mt5.orders_get() or ())
@@ -157,9 +170,6 @@ def node_risk_check(state: BraveState) -> BraveState:
         if not account.trade_allowed:
             return _risk_fail(state, "Trading not allowed on this account")
 
-        guards = state.get("guardrails")
-        if guards is None:
-            return _risk_fail(state, "Guardrails not available")
         verdict = guards.check(account)
         if not verdict.ok:
             return _risk_fail(state, f"{verdict.code}: {verdict.reason}")

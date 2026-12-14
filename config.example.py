@@ -88,6 +88,18 @@ def _float(name: str, default: float) -> float:
         return default
 
 
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    _PARSE_ERRORS.append(f"{name}={raw!r} is not true/false")
+    return default
+
+
 def _list(name: str, default: list[str]) -> list[str]:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -128,7 +140,7 @@ MT5_PASSWORD = os.getenv("MT5_PASSWORD", "")
 # (below) then narrows it to what performs. A comma list restricts the universe.
 SYMBOLS               = _list("SYMBOLS", ["ALL"])
 LOT_SIZE              = _float("LOT_SIZE", 0.01)             # absolute ceiling per order
-MAX_TRADES            = _int("MAX_TRADES", 1)                # open positions+orders per symbol
+# One position (or pending order) per pair is fixed by D32 — guardrails.MAX_POSITIONS_PER_PAIR
 MAX_OPEN_TOTAL        = _int("MAX_OPEN_TOTAL", 5)            # across all symbols — caps correlated exposure
 RISK_PER_TRADE_PCT    = _float("RISK_PER_TRADE_PCT", 0.005)  # 0.5% of balance (D16)
 
@@ -140,6 +152,13 @@ LOSS_STREAK_LIMIT     = _int("LOSS_STREAK_LIMIT", 4)          # losses in a row 
 LOSS_STREAK_PAUSE_MIN = _int("LOSS_STREAK_PAUSE_MIN", 60)     # length of that pause
 MAX_SPREAD_PIPS       = _float("MAX_SPREAD_PIPS", 1.5)        # at signal and again at send
 MIN_TP_SPREAD_RATIO   = _float("MIN_TP_SPREAD_RATIO", 4.0)    # TP distance >= 4x the spread
+PAIR_COOLDOWN_MIN     = _int("PAIR_COOLDOWN_MIN", 15)         # D32: no new entry on a pair for 15 min after one
+
+# ── Observe-only (default ON until strategy v1 exists) ────────────────
+# Runs everything (publishing, exits, order management) but calls no strategy
+# and sends no new orders. The 1.0-baseline strategy must never trade on the
+# ECN account: the bot refuses to start there with OBSERVE_ONLY=false.
+OBSERVE_ONLY          = _bool("OBSERVE_ONLY", True)
 
 # ── Pair pruning ──────────────────────────────────────────────────────
 # After PRUNE_MIN_TRADES closed trades a pair is disabled if its mean R per
@@ -169,8 +188,6 @@ def validate_config() -> list[str]:
         errors.append("SYMBOLS is empty")
     if not 0 < LOT_SIZE <= 1.0:
         errors.append(f"LOT_SIZE={LOT_SIZE} must be > 0 and <= 1.0")
-    if MAX_TRADES < 1:
-        errors.append(f"MAX_TRADES={MAX_TRADES} must be at least 1")
     if MAX_OPEN_TOTAL < 1:
         errors.append(f"MAX_OPEN_TOTAL={MAX_OPEN_TOTAL} must be at least 1")
     if PRUNE_MIN_TRADES < 1:
@@ -189,6 +206,8 @@ def validate_config() -> list[str]:
         errors.append(f"LOSS_STREAK_PAUSE_MIN={LOSS_STREAK_PAUSE_MIN} must be at least 1")
     if not MAX_SPREAD_PIPS > 0:
         errors.append(f"MAX_SPREAD_PIPS={MAX_SPREAD_PIPS} must be > 0")
+    if PAIR_COOLDOWN_MIN < 0:
+        errors.append(f"PAIR_COOLDOWN_MIN={PAIR_COOLDOWN_MIN} must be 0 or more")
     if MIN_TP_SPREAD_RATIO < 1:
         errors.append(f"MIN_TP_SPREAD_RATIO={MIN_TP_SPREAD_RATIO} must be at least 1")
 

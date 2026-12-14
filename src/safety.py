@@ -81,3 +81,25 @@ def require_demo(account, expected_login: int | None = None) -> None:
         f"Account {login} is {account_mode(account)}, not DEMO — Brave v4 trades demo accounts only. "
         "Log the MT5 terminal into the demo account and restart."
     )
+
+
+BASELINE_VERSION = "1.0-baseline"
+
+
+def account_type(server: str) -> str:
+    """'ECN' or 'PRO' from the broker server name (RoboForex-ECN, RoboForex-Pro), else the name."""
+    up = (server or "").upper()
+    return "ECN" if "ECN" in up else "PRO" if "PRO" in up else (server or "UNKNOWN")
+
+
+def entry_refusal(account, strategy_version: str, observe_only: bool) -> str | None:
+    """
+    Why no new order may be sent, or None. Checked at startup and again right
+    before every order_send: observe-only mode sends nothing, and the old
+    1.0-baseline strategy never trades on an ECN account (owner, 2026-12-14).
+    """
+    if observe_only:
+        return "observe-only mode (OBSERVE_ONLY=true): no new orders"
+    if strategy_version == BASELINE_VERSION and account_type(getattr(account, "server", "")) == "ECN":
+        return f"strategy {BASELINE_VERSION} may not trade on an ECN account"
+    return None

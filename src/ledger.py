@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import LOG_DIR
+from servertime import to_utc
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ def close_from_deals(deals) -> dict | None:
     net = round(profit + commission + swap + fee, 2)
     return {
         "exit_price": float(last.price),
-        "closed_at": datetime.fromtimestamp(int(last.time), timezone.utc).isoformat(),
+        "closed_at": to_utc(last.time).isoformat(),          # MT5 deal time is server time
         "deal_reason": int(getattr(last, "reason", -1)),
         "profit": profit, "commission": commission, "swap": swap, "fee": fee,
         "net": net, "costs": round(-(commission + swap + fee), 2),

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import guardrails as g
+import guardrails
 from conftest import make_account
 
 TAG = "TEST 1"
@@ -145,7 +146,8 @@ def test_unreadable_history_falls_back_to_first_reading(tmp_path):
 
 def test_day_start_from_mt5_finds_positions_across_midnight(mt5):
     midnight = datetime(2026, 12, 14, tzinfo=timezone.utc)
-    ts = lambda h: (midnight + timedelta(hours=h)).timestamp()
+    import servertime
+    ts = lambda h: servertime.to_server_epoch(midnight + timedelta(hours=h))   # MT5 times are server time
     mt5.account_info = lambda: make_account(balance=1000.0)
     mt5.history_deals_get = lambda a, b: [
         SimpleNamespace(time=ts(-1), entry=0, position_id=1, profit=0, commission=-0.03, swap=0, fee=0),
@@ -266,3 +268,32 @@ def test_tp_must_be_four_spreads_away():
 def test_no_quote_fails():
     assert not g.spread_check(EURUSD, None, "BUY", 1.1)[0]
     assert not g.spread_check(EURUSD, tick(0, 1.1), "BUY", 1.2)[0]
+
+
+# ── D32: one per pair, cooldown ───────────────────────────────────────
+def test_check_pair_rules(tmp_path):
+    g = guardrails.Guardrails("T", path=tmp_path / "g.json", trade_rows=lambda: [])
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
+    assert g.check_pair("EURUSD", 0, None, now).ok
+    assert g.check_pair("EURUSD", 1, None, now).code == guardrails.PAIR_OPEN
+    v = g.check_pair("EURUSD", 0, now - timedelta(minutes=14, seconds=59), now)
+    assert v.code == guardrails.PAIR_COOLDOWN and "until 10:00" in v.reason
+    assert g.check_pair("EURUSD", 0, now - timedelta(minutes=15), now).ok
+
+
+def test_last_entry_from_log_uses_filled_rows_of_that_pair(tmp_path):
+    rows = [
+        {"symbol": "EURUSD", "outcome": "EXECUTED", "timestamp": "2026-12-14T09:50:00+00:00"},
+        {"symbol": "EURUSD", "outcome": "RISK_FAIL", "timestamp": "2026-12-14T09:58:00+00:00"},
+        {"symbol": "EURUSD", "outcome": "ORDER_PLACED", "timestamp": "2026-12-14T09:59:00+00:00"},
+        {"symbol": "GBPUSD", "outcome": "EXECUTED", "timestamp": "2026-12-14T09:59:30+00:00"},
+    ]
+    g = guardrails.Guardrails("T", path=tmp_path / "g.json", trade_rows=lambda: rows)
+    assert g.last_entry_from_log("EURUSD") == datetime(2026, 12, 14, 9, 50, tzinfo=timezone.utc)
+
+
+def test_status_reports_pair_rules(tmp_path):
+    from conftest import make_account
+    g = guardrails.Guardrails("T", path=tmp_path / "g.json", trade_rows=lambda: [])
+    s = g.status(make_account())
+    assert s["max_positions_per_pair"] == 1 and s["cooldown_min"] == 15

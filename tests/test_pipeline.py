@@ -35,11 +35,18 @@ class FakeNews:
 
 
 class FakeGuards:
-    def __init__(self, verdict=guardrails.OK):
-        self.verdict = verdict
+    """Account-level verdict faked; the per-pair rules (D32) are the real ones."""
+    limits = guardrails.Limits()
+    check_pair = guardrails.Guardrails.check_pair
+
+    def __init__(self, verdict=guardrails.OK, last_entry=None):
+        self.verdict, self.last_entry = verdict, last_entry
 
     def check(self, account):
         return self.verdict
+
+    def last_entry_from_log(self, symbol):
+        return self.last_entry
 
 
 class Ref:
@@ -73,6 +80,7 @@ def pipe(mt5, monkeypatch, tmp_path):
 
     mt5.positions_get = lambda **k: ()
     mt5.orders_get = lambda **k: ()
+    mt5.history_deals_get = lambda *a, **k: ()
     mt5.account_info = lambda: make_account()
     mt5.symbol_info = lambda s: SimpleNamespace(point=0.00001, digits=5)
     mt5.symbol_info_tick = lambda s: SimpleNamespace(bid=1.10000, ask=1.10010)
@@ -170,3 +178,46 @@ def test_limit_setup_without_order_book_is_refused(pipe):
     result = run(pipe)
     assert not result["executed"] and not pipe.sent
     assert pipe.rows[-1]["outcome"] == "EXECUTION_FAILED"
+
+
+# ── D32: one position per pair, 15-minute cooldown after an entry ─────
+def test_second_position_on_a_pair_is_blocked(pipe, mt5):
+    mt5.positions_get = lambda **k: (SimpleNamespace(ticket=5),) if k.get("symbol") == "EURUSD" else ()
+    result = run(pipe)
+    assert not pipe.sent and result["risk_reason"].startswith("PAIR_OPEN")
+
+
+def test_pending_order_counts_as_the_pairs_one(pipe, mt5):
+    mt5.orders_get = lambda **k: (SimpleNamespace(ticket=9),) if k.get("symbol") == "EURUSD" else ()
+    assert run(pipe)["risk_reason"].startswith("PAIR_OPEN")
+
+
+def test_cooldown_from_the_trade_log(pipe):
+    from datetime import datetime, timedelta, timezone
+    recent = datetime.now(timezone.utc) - timedelta(minutes=10)
+    result = run(pipe, guards=FakeGuards(last_entry=recent))
+    assert not pipe.sent and result["risk_reason"].startswith("PAIR_COOLDOWN")
+
+
+def test_cooldown_from_mt5_deal_history_in_server_time(pipe, mt5):
+    from datetime import datetime, timedelta, timezone
+    import servertime
+    from trade_executor import MAGIC_NUMBER
+    t = servertime.to_server_epoch(datetime.now(timezone.utc) - timedelta(minutes=14))
+    mt5.history_deals_get = lambda *a, **k: (SimpleNamespace(symbol="EURUSD", magic=MAGIC_NUMBER, entry=0,
+                                                             time=t),)
+    assert run(pipe)["risk_reason"].startswith("PAIR_COOLDOWN")
+
+
+def test_cooldown_over_after_15_minutes(pipe, mt5):
+    from datetime import datetime, timedelta, timezone
+    old = datetime.now(timezone.utc) - timedelta(minutes=16)
+    assert run(pipe, guards=FakeGuards(last_entry=old))["executed"]
+
+
+def test_manual_trades_do_not_start_a_cooldown(pipe, mt5):
+    from datetime import datetime, timedelta, timezone
+    import servertime
+    t = servertime.to_server_epoch(datetime.now(timezone.utc) - timedelta(minutes=5))
+    mt5.history_deals_get = lambda *a, **k: (SimpleNamespace(symbol="EURUSD", magic=0, entry=0, time=t),)
+    assert run(pipe)["executed"]

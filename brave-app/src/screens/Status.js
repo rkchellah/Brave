@@ -48,7 +48,8 @@ export default function Status({ d, app, now, stateKey, onState }) {
         <Row label="Losses in a row" value={`${g.losses_in_a_row} / ${g.loss_streak_limit}`} />
         <Row label="Drawdown" value={`${pct(g.drawdown_pct)} / ${pct(g.drawdown_limit_pct, 0)}`} />
         <Row label="Spread cap" value={`${g.max_spread_pips} pips`} />
-        <Row label="Pair cooldown" value={`${g.cooldown_min} min`} last />
+        <Row label="Per pair" value={`${g.max_positions_per_pair} position at a time`} />
+        <Row label="Pair cooldown" value={`${g.cooldown_min} min after an entry`} last />
       </Card>
 
       <Card>

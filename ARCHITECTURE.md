@@ -103,7 +103,7 @@ Candle shape: `{time, open, high, low, close, volume, spread}`.
 |---|---|---|
 | `detect` | Run the strategy, log the evaluation, validate the signal | No signal / disabled pair / malformed → END |
 | `news` | Calendar blackout ±30 min around high-impact events | Calendar down, stale (> 2 h) or pair unmapped → END (fail closed) |
-| `risk_check` | `MAX_TRADES` per pair, `MAX_OPEN_TOTAL` across account, demo, guardrails, spread, sanity | Any failure → END; guardrails missing → END |
+| `risk_check` | one position/order per pair + 15-min pair cooldown (D32), `MAX_OPEN_TOTAL` across account, demo, guardrails, spread, sanity | Any failure → END; guardrails missing → END |
 | `execute` | `place_order()`, push alert | Structured failure → `EXECUTION_FAILED` alert |
 
 trade_log `outcome`: `EXECUTED`, `EXECUTION_FAILED`, `NEWS_BLOCKED`, `RISK_FAIL`.
@@ -182,7 +182,7 @@ Environment variable → `.env` → `config.py` default. `validate_config()` rai
 FINNHUB_API_KEY (headlines for the app only)
 FIREBASE_DATABASE_URL, FIREBASE_CREDENTIALS, USER_ID
 MT5_LOGIN, MT5_SERVER (prompt defaults), MT5_PASSWORD (unattended only), MT5_SESSION_HOURS
-SYMBOLS (ALL | comma list), LOT_SIZE, MAX_TRADES, MAX_OPEN_TOTAL
+SYMBOLS (ALL | comma list), LOT_SIZE, MAX_OPEN_TOTAL, PAIR_COOLDOWN_MIN, OBSERVE_ONLY
 RISK_PER_TRADE_PCT
 DAILY_LOSS_LIMIT_PCT, MAX_DRAWDOWN_PCT, MAX_TRADES_PER_HOUR, LOSS_STREAK_LIMIT,
 LOSS_STREAK_PAUSE_MIN, MAX_SPREAD_PIPS, MIN_TP_SPREAD_RATIO
