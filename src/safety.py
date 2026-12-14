@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import MetaTrader5 as mt5
 
+from config import MT5_LOGIN
+
 _MODE_NAMES = {
     "ACCOUNT_TRADE_MODE_DEMO":    "DEMO",
     "ACCOUNT_TRADE_MODE_CONTEST": "CONTEST",
@@ -30,6 +32,14 @@ _MODE_NAMES = {
 
 class LiveAccountError(RuntimeError):
     """The connected MT5 account is not a demo account. The bot must stop."""
+
+
+class WrongAccountError(LiveAccountError):
+    """
+    MT5 is logged in to an account other than MT5_LOGIN (D35). Its files and
+    Firebase nodes live under MT5_LOGIN, so the bot must stop rather than mix
+    two accounts' data. A subclass, so every LiveAccountError handler stops.
+    """
 
 
 def account_mode(account) -> str:
@@ -53,11 +63,20 @@ def is_demo(account) -> bool:
     return getattr(account, "trade_mode", None) == demo
 
 
-def require_demo(account) -> None:
-    """Raise LiveAccountError unless `account` is a demo account."""
-    if is_demo(account):
-        return
+def require_demo(account, expected_login: int | None = None) -> None:
+    """
+    Raise LiveAccountError unless `account` is a demo account, and
+    WrongAccountError unless it is the configured account (MT5_LOGIN).
+    """
+    expected = MT5_LOGIN if expected_login is None else expected_login
     login = getattr(account, "login", "?") if account is not None else "?"
+    if is_demo(account):
+        if login != expected:
+            raise WrongAccountError(
+                f"MT5 is logged in to account {login}, but this bot is configured for {expected} "
+                "(MT5_LOGIN). Log the terminal into the configured account, or change MT5_LOGIN."
+            )
+        return
     raise LiveAccountError(
         f"Account {login} is {account_mode(account)}, not DEMO — Brave v4 trades demo accounts only. "
         "Log the MT5 terminal into the demo account and restart."

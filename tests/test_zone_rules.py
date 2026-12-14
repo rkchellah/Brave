@@ -275,3 +275,36 @@ def test_uk_session_follows_bst_and_gmt():
 def test_server_time_is_new_york_plus_seven():
     assert zr.server_to_utc(utc(2026, 12, 14, 10, 0)) == utc(2026, 12, 14, 8, 0)
     assert zr.server_to_utc(utc(2026, 7, 14, 10, 0)) == utc(2026, 7, 14, 7, 0)
+
+
+# ── Execution on bid/ask (AGENT #17) ────────────────────────────────────
+# Bars are bid prices; ask = bid + spread. Spread 0.2 pips here.
+SPREAD = 0.2 * PIP
+
+
+def test_buy_limit_fills_on_ask():
+    entry = 1.1005
+    assert not zr.limit_filled(UP, entry, 1.1020, entry, SPREAD)            # bid touched, ask 0.2p short
+    assert zr.limit_filled(UP, entry, 1.1020, entry - SPREAD, SPREAD)       # ask reaches entry
+
+
+def test_sell_limit_fills_on_bid():
+    entry = 1.1005
+    assert zr.limit_filled(DOWN, entry, entry, 1.0990, SPREAD)              # bid reaches entry
+    assert not zr.limit_filled(DOWN, entry, entry - 0.1 * PIP, 1.0990, SPREAD)
+
+
+def test_buy_stop_and_target_trigger_on_bid():
+    stop, target = 1.0990, 1.1030
+    assert zr.stop_hit(UP, stop, 1.1000, stop, SPREAD)
+    assert not zr.stop_hit(UP, stop, 1.1000, stop + 0.1 * PIP, SPREAD)      # ask lower would not count
+    assert zr.target_hit(UP, target, target, 1.1000, SPREAD)
+    assert not zr.target_hit(UP, target, target - SPREAD / 2, 1.1000, SPREAD)  # only the ask got there
+
+
+def test_sell_stop_and_target_trigger_on_ask():
+    stop, target = 1.1030, 1.0990
+    assert zr.stop_hit(DOWN, stop, stop - SPREAD, 1.1000, SPREAD)           # bid below, ask at stop
+    assert not zr.stop_hit(DOWN, stop, stop - 2 * SPREAD, 1.1000, SPREAD)
+    assert zr.target_hit(DOWN, target, 1.1010, target - SPREAD, SPREAD)     # ask down to target
+    assert not zr.target_hit(DOWN, target, 1.1010, target, SPREAD)          # bid at target, ask still above

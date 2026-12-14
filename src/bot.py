@@ -93,7 +93,16 @@ BOT_VERSION = "Brave v4.0"
 # them; --cleanup-firebase removes them (mt5_config held a plaintext password).
 # news_analysis held DeepSeek verdicts, removed in D24; `news` replaces it.
 OBSOLETE_FIREBASE_NODES = ("pending_signals", "brave_config", "bot_config", "mt5_config",
-                           "news_analysis")
+                           "news_analysis",
+                           # D35: v4 nodes that used to sit directly under users/<uid>;
+                           # they now live under users/<uid>/accounts/<MT5_LOGIN>.
+                           "bot_status", "commands", "health", "alerts", "news",
+                           "market_status", "pair_performance", "strategy")
+
+
+def firebase_base() -> str:
+    """D35: every node the bot writes or reads lives under the account's own path."""
+    return f"users/{USER_ID}/accounts/{MT5_LOGIN}"
 
 # ── Logging — rotating daily, keep 7 days ─────────────────────────────
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -293,7 +302,7 @@ class BraveBot:
                 cred = credentials.Certificate(FIREBASE_CREDENTIALS)
                 firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DATABASE_URL})
 
-            base = f"users/{USER_ID}"
+            base = firebase_base()
             self.status_ref        = db.reference(f"{base}/bot_status")
             self.command_ref       = db.reference(f"{base}/commands")
             self.health_ref        = db.reference(f"{base}/health")

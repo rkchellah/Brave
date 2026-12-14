@@ -47,7 +47,7 @@ def now_uk() -> str:
 
 
 def days_logged(path: Path) -> set[str]:
-    if not path.exists():
+    if not path.exists() or path.stat().st_size == 0:
         return set()
     with path.open(encoding="utf-8") as f:
         return {row["uk_time"][:10] for row in csv.DictReader(f) if row["stale"] == "0"}
@@ -87,7 +87,7 @@ def main():
 
     out = ROOT / "logs" / "accounts" / str(args.account) / "costs" / "spreads.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
-    new_file = not out.exists()
+    new_file = not out.exists() or out.stat().st_size == 0
     days = days_logged(out)
     print(f"Logging {', '.join(names)} to {out}; {len(days)} of {args.days} days already logged", flush=True)
 
@@ -95,6 +95,7 @@ def main():
         w = csv.writer(f)
         if new_file:
             w.writerow(COLUMNS)
+            f.flush()   # header on disk at once, so a stop before the first sample leaves a valid file
         connected = True
         while len(days) < args.days:
             time.sleep(60 - time.time() % 60 + 0.5)   # just after each minute boundary

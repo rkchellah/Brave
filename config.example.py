@@ -149,7 +149,11 @@ PRUNE_MIN_EXPECTANCY_R  = _float("PRUNE_MIN_EXPECTANCY_R", 0.0)
 PRUNE_MIN_PROFIT_FACTOR = _float("PRUNE_MIN_PROFIT_FACTOR", 1.0)
 
 # ── Logging ───────────────────────────────────────────────────────────
-LOG_DIR = _path("LOG_DIR", "logs")
+# D35: one folder per account, so a second account can never mix its files
+# with this one. MT5_LOGIN is required (validate_config); the bot refuses to
+# run if MT5 reports a different account (safety.require_demo).
+LOG_ROOT = _path("LOG_DIR", "logs")
+LOG_DIR = str(Path(LOG_ROOT) / "accounts" / (str(MT5_LOGIN) if MT5_LOGIN > 0 else "unset"))
 
 
 # ── Validation ────────────────────────────────────────────────────────
@@ -159,6 +163,8 @@ def validate_config() -> list[str]:
     """
     errors = list(_PARSE_ERRORS)
 
+    if MT5_LOGIN <= 0:
+        errors.append("MT5_LOGIN must be set: it names the account's log folder and Firebase path (D35)")
     if not SYMBOLS:
         errors.append("SYMBOLS is empty")
     if not 0 < LOT_SIZE <= 1.0:

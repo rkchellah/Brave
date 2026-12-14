@@ -42,3 +42,19 @@ def test_missing_demo_constant_fails_closed(monkeypatch):
     monkeypatch.delattr(safety.mt5, "ACCOUNT_TRADE_MODE_DEMO")
     with pytest.raises(LiveAccountError):
         require_demo(make_account(mode=0))
+
+
+def test_other_account_is_refused():
+    # D35: a demo account that is not MT5_LOGIN (12345678 in tests) must stop the bot
+    from safety import WrongAccountError
+    with pytest.raises(WrongAccountError, match="configured for 12345678"):
+        require_demo(make_account(mode=0, login=87654321))
+    assert issubclass(WrongAccountError, LiveAccountError)
+
+
+def test_logs_and_firebase_are_per_account():
+    import config
+    from pathlib import Path
+    assert Path(config.LOG_DIR).parts[-2:] == ("accounts", "12345678")
+    import bot
+    assert bot.firebase_base().endswith("/accounts/12345678")

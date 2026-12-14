@@ -29,6 +29,8 @@ SRC = ROOT / "src"
 # ── 2. Isolated log directory (env var beats .env and the default) ──────
 _TMP_LOGS = Path(tempfile.mkdtemp(prefix="brave_test_logs_"))
 os.environ["LOG_DIR"] = str(_TMP_LOGS)
+# The fake account below (login 12345678) is the configured account (D35).
+os.environ["MT5_LOGIN"] = "12345678"
 
 # ── 1. Fake MetaTrader5 ─────────────────────────────────────────────────
 MT5_CONSTANTS = {

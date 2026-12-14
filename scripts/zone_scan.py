@@ -373,6 +373,12 @@ def scan_pair_tf(symbol, tf, z, h4, h1, h4b, h1b, spec, window_start, opts: Opti
             rec["reason"] = f"S9 entry not in the {'lower' if d == UP else 'upper'} half of the H1 range"
             continue
         rec["passed"].append("S1 UK session, S9 discount/premium")
+        # Z9: only the first touch may trade. The chart touch is on the bid;
+        # a buy limit needs the ASK (bid + spread) to reach the entry on that bar.
+        if not zr.limit_filled(d, zone.near, hi[j], lo[j], spec["spread_pips"] * spec["pip"]):
+            rec["reason"] = "Z9 first touch did not fill the limit (ask short of the entry)"
+            continue
+        rec["passed"].append("limit filled on first touch")
         rec["stage"] = "setup-candidate"
 
         reasons = {}
@@ -628,7 +634,7 @@ AGENT_CHOICES = [
     "Section 5: the stop is pushed beyond ANY unfilled imbalance it would sit inside (either direction), plus the same buffer.",
     "Section 6: an opposing imbalance's target is its near side (where price reaches it first).",
     # How the scan models time and fills (scripts/zone_scan.py)
-    "Fill model: limit buy fills when the bid low reaches the near edge (sell: bid high); the ask-side spread is ignored.",
+    "Fill model: bars are bid; a buy limit fills only if the ASK (bid + measured median spread) reaches the entry on the first-touch bar, a sell limit on the bid; otherwise the zone is used up unfilled (Z9). Buy SL/TP trigger on the bid, sell SL/TP on the ask.",
     "Touch time = open time of the touching bar; section 4 order conditions (session, trend, S7, S9) are checked at that bar.",
     "Higher-timeframe trend at a moment = state after the last H4/H1 bar that had closed by then.",
     "Server clock = New York time + 7 h (fits every 2026 week opening at Monday 00:00 server time).",

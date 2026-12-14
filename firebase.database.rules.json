@@ -5,8 +5,12 @@
     "users": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
-        "commands": {
-          ".write": "auth != null && auth.uid === $uid && newData.hasChildren(['action', 'timestamp']) && (newData.child('action').val() === 'stop' || newData.child('action').val() === 'start') && newData.child('timestamp').isString()"
+        "accounts": {
+          "$account": {
+            "commands": {
+              ".write": "auth != null && auth.uid === $uid && newData.hasChildren(['action', 'timestamp']) && (newData.child('action').val() === 'stop' || newData.child('action').val() === 'start') && newData.child('timestamp').isString()"
+            }
+          }
         }
       }
     }

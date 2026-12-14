@@ -441,6 +441,35 @@ def first_touch(zone: Zone, high, low, start: int) -> tuple[int | None, bool]:
 
 
 # --------------------------------------------------------------------------
+# Order execution on bid/ask
+# --------------------------------------------------------------------------
+# MT5 bars are BID prices; ask = bid + spread (spread in price units).
+# Chart rules (zones, imbalance fills, Z10) use the bid bars as drawn.
+# Execution follows how MT5 fills: a buy opens at the ask and closes at the
+# bid; a sell opens at the bid and closes at the ask.
+
+def limit_filled(direction: int, entry: float, bar_high: float, bar_low: float, spread: float) -> bool:
+    """Buy limit fills when the ASK reaches entry; sell limit when the BID does."""
+    if direction == UP:
+        return bar_low + spread <= entry
+    return bar_high >= entry
+
+
+def stop_hit(direction: int, stop: float, bar_high: float, bar_low: float, spread: float) -> bool:
+    """A buy's stop triggers on the BID; a sell's stop on the ASK."""
+    if direction == UP:
+        return bar_low <= stop
+    return bar_high + spread >= stop
+
+
+def target_hit(direction: int, target: float, bar_high: float, bar_low: float, spread: float) -> bool:
+    """A buy's take-profit triggers on the BID; a sell's on the ASK."""
+    if direction == UP:
+        return bar_high >= target
+    return bar_low + spread <= target
+
+
+# --------------------------------------------------------------------------
 # Stop and target (sections 5 and 6)
 # --------------------------------------------------------------------------
 

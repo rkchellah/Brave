@@ -2,6 +2,47 @@
 
 ## Current state (2026-12-14) — read before the older notes below
 
+**ECN account (2026-12-14, latest — D34–D37):** the ECN demo (1:100) is the
+test account; the Pro demo (68343238) is retired. Built, not yet run on ECN:
+- Per-account data (D35/D36): `MT5_LOGIN` required; logs in
+  `logs/accounts/<MT5_LOGIN>/`; Firebase under `users/<uid>/accounts/<MT5_LOGIN>/`;
+  `safety.require_demo` stops the bot if MT5 is on another account
+  (`WrongAccountError`). Rules file updated (not deployed). Old `logs/` files
+  stay. `--cleanup-firebase` now also deletes the old flat v4 nodes.
+- Read-only scripts: `account_check.py` (specs, hedging/netting, `--compare`;
+  Pro snapshot saved in `logs/accounts/68343238/account_check.json`),
+  `spread_log.py` (5 UK session days), `costs_report.py` (spread summary +
+  commission from deal history → `costs.json`), `zone_scan.py` now needs
+  `--account` and measured costs (or `--assumed-cost`, labelled ASSUMED),
+  checks the server clock model on the server it connects to, and writes to
+  `logs/accounts/<account>/calibration/`.
+- ECN account **67322577** on RoboForex-ECN, checked 2026-12-14: hedging,
+  1:100, plain symbol names, volume_min/step 0.01; same as Pro apart from
+  server and leverage (`logs/accounts/67322577/account_check.json`).
+- Execution on bid/ask (was AGENT #17): `zone_rules.limit_filled`,
+  `stop_hit`, `target_hit`; a buy limit fills on the ask, a sell limit on the
+  bid, buy SL/TP on the bid, sell SL/TP on the ask. The scan requires the ask
+  to reach the entry on the first-touch bar (else the zone is used unfilled).
+- **Next (owner):** set `.env` MT5_LOGIN=67322577, MT5_SERVER=RoboForex-ECN;
+  run `scripts\spread_log.py --account 67322577` in its own terminal for
+  5 UK session days; place 3 manual 0.01 trades (EURUSD, USDJPY, EURGBP) and
+  close them. **Then (agent):** `costs_report.py --account 67322577 --since
+  <first trade date>` → `zone_scan.py --account 67322577 --levers`.
+
+**Strategy v1 (2026-12-14, later):** the owner's Brain files
+`brave-strategy-v1.md`, `brave-plan.md`, `brave-architecture.md` replace the
+earlier strategy and exit decisions (recorded as D30–D33). D23's ATR stop, time
+stop and Friday rule are gone; build step 7 and step 12 below follow D30/D33.
+- Built (read-only, no trading code changed): `scripts/zone_rules.py` (S1–S9,
+  Z1–Z10, stop/target, UK sessions as pure functions, 23 tests in
+  `tests/test_zone_rules.py`) and `scripts/zone_scan.py` (MT5 demo history →
+  `logs/calibration/zone_scan_report.md`, `zones_M15.csv`, `zones_M5.csv`,
+  40 chart PNGs). Run: `.venv\Scripts\python.exe scripts\zone_scan.py`.
+- `requirements-dev.txt` gains matplotlib and tzdata (tzdata will also be
+  needed by the bot once session hours are in `src/`).
+- Waiting on the owner: review the report and the 40 charts (agree/disagree),
+  and the AGENT choices listed in the report header.
+
 **Rulebook:** the owner's `brave-plan.md` in Google Drive (Brain 🧠/projects).
 Where it conflicts with the 2026-12-06 notes below, the plan wins (see D14–D29).
 
@@ -61,12 +102,15 @@ app designs in `brave-design-files/` and decisions D22–D28):
    ANALYSE node; keep the calendar blackout (fails closed); refuse a pair
    with no currency mapping (built, D29); publish the calendar and
    currency-matched headlines for the News screen.
-   **6b.** LangGraph keep or replace (D28). Do this together with step 6,
-   once the owner answers.
+   **6b.** Replace LangGraph with plain functions detect → news → risk
+   check → execute (D28 answered); drop `langgraph` from requirements.
+   **6c.** D29 changes: rebuild a missed day's starting equity from MT5 deal
+   history; remove `--clear-drawdown-halt` (a drawdown halt ends the version).
 7. Exit manager (D23): ATR stop, fixed TP, time stop, close before
    high-impact news, no weekend holding. Runs every cycle, also while
-   stopped (D22). `exit_reason` per trade. **Blocked on:** the owner's values
-   for the five rules.
+   stopped (D22). `exit_reason` per trade. Values decided in D23: stop
+   1.5 × M1 ATR, TP 1.5 × stop (≥ 4× spread), time stop 20 min, news exit
+   10 min before, no entries after Fri 19:00 UTC, all closed by 20:30 UTC.
 8. Trade log + stats (D17, D25): strategy_version, trade number per version
    and per pair, session, spread at signal and at send, asked/fill price,
    slippage (estimate), ATR, blackout state, exit_reason, commission on the
@@ -75,10 +119,9 @@ app designs in `brave-design-files/` and decisions D22–D28):
    trade, avg win/loss, max drawdown, R alongside. Test progress toward 100
    trades and PF ≥ 1.30 (D27).
    **8b.** Version fingerprint (D18), including the exit rule values (D23).
-9. Firebase contract for the designs: heartbeat; MT5/AutoTrading state;
-   live guardrail counters; bot, data-contract and strategy versions with the
-   fingerprint; per-trade detail; news; the Activity feed of blocked setups,
-   trades, STOP/START and guardrail events only (D26). Document it in README.
+9. Firebase contract: **drafted** in `docs/firebase-contract.md` (2026-12-14),
+   waiting for the owner's review and its six open questions. Then the bot
+   publishes it and the app switches from mock data to Firebase.
 10. Pairs (D14): measure average spread per major on the demo, propose the
    3–4 lowest; fixed `SYMBOLS`; pruning off; stats kept. The spread
    guardrail (1.5 pips, pip = 10 points on 5/3 digits) is meant for majors.
@@ -88,12 +131,15 @@ app designs in `brave-design-files/` and decisions D22–D28):
    layer by default, D19); the agent codes them, sets a new
    `STRATEGY_VERSION`, freezes it.
 13. First demo run end to end, then hands off until 100 trades (D27).
-14. App (owner only): build from `brave-design-files/` against the step 9
-   contract.
+14. App (agent, D10 withdrawn): after the contract is approved, build
+   `brave-app/` from `brave-design-files/` on a mock data file: tabs Home,
+   Trades (+ detail), News, Activity, Status; remove Signals, Insights,
+   Alerts, the broker card, AUTO/MANUAL, Frost. The owner set the order:
+   contract → app on mock data → step 9.
 
-**Open owner questions:** exit rule values (D23); risk per trade, and
-LangGraph keep or replace (D28); whether PF without the best trade has its own
-pass threshold (D27).
+**Open owner questions:** whether PF without the best trade has its own
+pass threshold (D27); the six questions at the end of
+`docs/firebase-contract.md`.
 
 Leave `projects.md` in Drive alone until v4 runs (owner).
 
