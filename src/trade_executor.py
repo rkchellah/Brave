@@ -262,6 +262,81 @@ def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave")
         return _failure(symbol, None, f"Unexpected error: {e}")
 
 
+def place_limit(symbol: str, signal: dict, comment: str = "Brave") -> dict:
+    """
+    Place a BUY LIMIT / SELL LIMIT at the signal's entry price, stop and target
+    attached (D30, D33). Same checks as place_order: demo account, trading
+    allowed, spread cap and TP >= 4x spread on a fresh quote, stops level.
+    ORDER_TIME_DAY: the broker removes it at the end of the server day if the
+    bot failed to cancel it. Never raises.
+    """
+    try:
+        signal = validate_signal(symbol, signal)
+        zone = signal.get("zone") or {}
+        if not all(k in zone for k in ("timeframe", "near", "far")):
+            raise ExecutionError(f"[{symbol}] Limit order needs zone {{timeframe, near, far}}")
+
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            raise ExecutionError(f"[{symbol}] Symbol not found in MT5")
+        if info.trade_mode != mt5.SYMBOL_TRADE_MODE_FULL:
+            raise ExecutionError(f"[{symbol}] Trading disabled for this symbol (mode {info.trade_mode})")
+        account = mt5.account_info()
+        if account is None:
+            raise ExecutionError(f"[{symbol}] No MT5 account info — terminal disconnected?")
+        try:
+            require_demo(account)
+        except LiveAccountError as e:
+            raise ExecutionError(f"[{symbol}] ORDER REFUSED — {e}") from e
+        if not account.trade_allowed:
+            raise ExecutionError(f"[{symbol}] Trading not allowed on this account")
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None or tick.ask <= 0 or tick.bid <= 0:
+            raise ExecutionError(f"[{symbol}] No valid tick — market data unavailable")
+
+        direction = signal["direction"]
+        price = round(signal["entry_price"], info.digits)
+        sl    = round(signal["suggested_sl"], info.digits)
+        tp    = round(signal["suggested_tp"], info.digits)
+        # A buy limit must sit below the ask, a sell limit above the bid
+        if (direction == "BUY" and not price < tick.ask) or (direction == "SELL" and not price > tick.bid):
+            raise ExecutionError(f"[{symbol}] Limit {price} is on the wrong side of the market "
+                                 f"(bid {tick.bid}, ask {tick.ask})")
+        spread_ok, spread_reason, _ = spread_check(info, tick, direction, tp)
+        if not spread_ok:
+            raise ExecutionError(f"[{symbol}] At send: {spread_reason}")
+        _respect_stops_level(symbol, price, sl, tp, info)
+        lot = calculate_lot(symbol, price, sl, info, account)
+
+        request = {
+            "action":    mt5.TRADE_ACTION_PENDING,
+            "symbol":    symbol,
+            "volume":    lot,
+            "type":      mt5.ORDER_TYPE_BUY_LIMIT if direction == "BUY" else mt5.ORDER_TYPE_SELL_LIMIT,
+            "price":     price,
+            "sl":        sl,
+            "tp":        tp,
+            "magic":     MAGIC_NUMBER,
+            "comment":   comment[:31],
+            "type_time": mt5.ORDER_TIME_DAY,
+        }
+        log.info(f"[{symbol}] Sending {direction} LIMIT {lot} lots @ {price} (SL {sl} / TP {tp})")
+        result = _send_with_fallbacks(request, info, symbol)
+        if result is None:
+            return _failure(symbol, None, f"order_send returned nothing ({mt5.last_error()})")
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            return _failure(symbol, result.retcode, getattr(result, "comment", "") or "Order rejected")
+        ticket = getattr(result, "order", 0)
+        return {"ok": True, "ticket": ticket, "price": price, "lot": lot, "sl": sl, "tp": tp,
+                "digits": info.digits, "retcode": result.retcode, "error": None}
+    except ExecutionError as e:
+        log.error(str(e))
+        return _failure(symbol, None, str(e))
+    except Exception as e:
+        log.exception(f"[{symbol}] Unexpected limit-order error: {e}")
+        return _failure(symbol, None, f"Unexpected error: {e}")
+
+
 def close_position(position, reason: str, deviation: int = 20) -> dict:
     """
     Close one open position at market (exit manager, D30). A BUY is closed by a

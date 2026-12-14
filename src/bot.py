@@ -79,7 +79,9 @@ import credentials as mt5_credentials  # noqa: E402
 import news_fetcher  # noqa: E402
 import news_filter  # noqa: E402
 from pipeline import STRATEGY_TAG, run_pipeline  # noqa: E402
+import activity  # noqa: E402
 import exits  # noqa: E402
+import orders as orders_module  # noqa: E402
 import sessions  # noqa: E402
 from trade_executor import MAGIC_NUMBER, close_position  # noqa: E402
 from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
@@ -87,7 +89,7 @@ from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook, _fb_key  # noqa: E402
 from safety import LiveAccountError, account_mode, require_demo  # noqa: E402
 from strategy import Strategy  # noqa: E402
-from trade_logger import list_open_fills, log_event, update_trade_outcome  # noqa: E402
+from trade_logger import list_open_fills, log_event, update_row, update_trade_outcome  # noqa: E402
 
 BOT_VERSION = "Brave v4.0"
 
@@ -124,6 +126,24 @@ logging.basicConfig(level=logging.INFO, handlers=[_log_handler, _console])
 log = logging.getLogger(__name__)
 
 
+_TIMEFRAMES = {"M1": "TIMEFRAME_M1", "M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15", "H1": "TIMEFRAME_H1"}
+
+
+def _last_closed_close(symbol: str, timeframe: str) -> float | None:
+    """Close of the last closed bar on the zone's timeframe (position 1 = last closed)."""
+    rates = mt5.copy_rates_from_pos(symbol, getattr(mt5, _TIMEFRAMES[timeframe]), 1, 1)
+    return None if rates is None or len(rates) == 0 else float(rates[0]["close"])
+
+
+def _on_limit_fill(order: dict, position) -> None:
+    """A pending limit filled: the trade log row becomes an executed trade."""
+    opened = datetime.fromtimestamp(int(position.time), timezone.utc).isoformat()
+    update_row(order["order_id"], outcome="EXECUTED", entry=position.price_open, timestamp=opened)
+    activity.emit("trade_opened", symbol=order["symbol"], direction=order["direction"],
+                  trade_id=str(position.ticket), lot=float(position.volume),
+                  asked_price=order["price"], fill_price=float(position.price_open))
+
+
 class BraveBot:
     BAR_SECONDS            = 60     # M1 — the execution timeframe
     BAR_CLOSE_DELAY        = 2      # seconds after the bar closes before evaluating
@@ -157,6 +177,8 @@ class BraveBot:
         self.news_filter = NewsFilter()
         self.pairs       = PairBook()
         self.guardrails  = Guardrails(STRATEGY_TAG, day_start=day_start_from_mt5)
+        self.orders      = orders_module.OrderBook(mt5, closed_close=_last_closed_close,
+                                                  on_fill=_on_limit_fill)
         self.exits       = exits.ExitManager(mt5, close_position, self.news_filter.next_event_time,
                                              MAGIC_NUMBER)
 
@@ -597,7 +619,7 @@ class BraveBot:
 
         for symbol in open_markets:
             try:
-                result = run_pipeline(symbol, config, firebase_refs,
+                result = run_pipeline(symbol, config, firebase_refs, orders=self.orders,
                                          pair_status=self.pairs.status(symbol),
                                          news_filter=self.news_filter,
                                          guardrails=self.guardrails)
@@ -657,6 +679,17 @@ class BraveBot:
                                       "code": self._guard_code})
             self._guard_code = code
         self._update_status({"guardrails": status, "paused_reason": code})
+
+    def _manage_orders(self) -> None:
+        try:
+            for ev in self.orders.manage(halted=self.halted, guard_code=self._guard_code,
+                                         news_status=self.news_filter.blackout_status):
+                if ev.get("type") == "order_cancelled":
+                    update_row(ev["order_id"], outcome="ORDER_CANCELLED", risk_check_result=ev["reason"])
+        except LiveAccountError:
+            raise
+        except Exception as e:
+            log.error(f"Order manager error: {e}")
 
     def _run_exits(self) -> None:
         try:
@@ -870,6 +903,7 @@ class BraveBot:
         """
         self._apply_control_state()
         self._run_exits()            # D30 exits: every tick, also while STOPPED (D22)
+        self._manage_orders()        # pending limits: fills, and cancels (stopped, halt, window, news, zone)
         self._observe_equity()
         self._update_fast_status()
         self._reconcile_closed_trades()

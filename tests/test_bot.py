@@ -46,7 +46,7 @@ def bot(monkeypatch, tmp_path):
 
 def stub_loop_parts(b, monkeypatch):
     for name in ("_update_fast_status", "_reconcile_closed_trades", "_refresh_universe", "_run_cycle",
-                 "_run_exits",
+                 "_run_exits", "_manage_orders",
                  "_observe_equity", "_publish_news", "_watch_guardrails"):
         monkeypatch.setattr(b, name, (lambda n: lambda *a, **k: b.calls.append(n))(name), raising=False)
 
@@ -97,6 +97,7 @@ def test_halted_tick_skips_cycle_but_keeps_monitoring(bot, monkeypatch):
     assert "_run_cycle" not in bot.calls
     assert "_reconcile_closed_trades" in bot.calls, "exits must still be reconciled while halted"
     assert "_run_exits" in bot.calls, "the exit manager must run while STOPPED (D22, D30)"
+    assert "_manage_orders" in bot.calls, "pending orders must be managed (cancelled) while STOPPED"
     assert "_update_fast_status" in bot.calls
     assert "_watch_guardrails" in bot.calls, "guardrail status must still be published while stopped"
     assert bot.status["is_running"] is False and bot.status["halted"] is True

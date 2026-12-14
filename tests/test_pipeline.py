@@ -131,3 +131,29 @@ def test_langgraph_is_gone():
     assert "langgraph" not in (root / "requirements.txt").read_text(encoding="utf-8").lower()
     for py in (root / "src").glob("*.py"):
         assert "langgraph" not in py.read_text(encoding="utf-8").lower(), py.name
+
+
+def test_limit_setup_goes_to_the_order_book(pipe, monkeypatch):
+    FakeStrategy.signal = {**SIGNAL, "entry_price": 1.09950, "order_type": "limit",
+                           "zone": {"timeframe": "M5", "near": 1.09950, "far": 1.09850}}
+    added = []
+
+    class Book:
+        def add(self, ticket, symbol, signal, lot, digits):
+            added.append((ticket, symbol, signal["direction"], lot, digits))
+
+    monkeypatch.setattr(graph, "place_limit", lambda symbol, signal, comment="": {
+        "ok": True, "ticket": 81, "price": 1.0995, "lot": 0.01, "digits": 5, "error": None})
+    result = graph.run_pipeline("EURUSD", {}, {}, news_filter=FakeNews(), guardrails=FakeGuards(),
+                                orders=Book())
+    assert result["executed"] and not pipe.sent, "a limit setup must not send a market order"
+    assert added == [(81, "EURUSD", "BUY", 0.01, 5)]
+    assert pipe.rows[-1]["outcome"] == "ORDER_PLACED"
+
+
+def test_limit_setup_without_order_book_is_refused(pipe):
+    FakeStrategy.signal = {**SIGNAL, "order_type": "limit",
+                           "zone": {"timeframe": "M5", "near": 1.1, "far": 1.099}}
+    result = run(pipe)
+    assert not result["executed"] and not pipe.sent
+    assert pipe.rows[-1]["outcome"] == "EXECUTION_FAILED"

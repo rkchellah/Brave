@@ -222,9 +222,28 @@ def update_trade_outcome(
         return None
 
 
-def list_open_fills() -> list[dict]:
-    """Rows that have an MT5 ticket but no exit yet — waiting for SL/TP/close."""
+def update_row(mt5_ticket: int | str, **fields) -> dict | None:
+    """Set fields on the row with this ticket (a limit order filling or being cancelled)."""
+    ticket = str(mt5_ticket).strip()
     rows = _read_rows(LOG_PATH) or []
+    target = next((r for r in rows if str(r.get("mt5_ticket", "")).strip() == ticket), None)
+    if target is None:
+        return None
+    for k, v in fields.items():
+        if k in COLUMNS:
+            target[k] = _cell(v)
+    try:
+        _rewrite(rows, LOG_PATH, COLUMNS)
+        return target
+    except (OSError, csv.Error) as e:
+        log.error(f"[trade_logger] Could not update ticket {ticket}: {e}")
+        return None
+
+
+def list_open_fills() -> list[dict]:
+    """Filled trades (not pending orders) with no exit yet — waiting for SL/TP/close."""
+    rows = [r for r in (_read_rows(LOG_PATH) or [])
+            if str(r.get("outcome", "")).strip() in ("EXECUTED", "")]
     return [
         {
             "ticket": str(row.get("mt5_ticket", "")).strip(),

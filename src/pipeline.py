@@ -44,7 +44,7 @@ from guardrails import spread_check
 from news_filter import CALENDAR_DOWN, CLEAR
 from safety import account_mode, is_demo
 from strategy import STRATEGY_NAME, STRATEGY_VERSION, Strategy
-from trade_executor import ExecutionError, place_order, validate_signal
+from trade_executor import ExecutionError, place_limit, place_order, validate_signal
 from trade_logger import log_evaluation, log_signal
 
 log = logging.getLogger(__name__)
@@ -72,6 +72,7 @@ class BraveState(TypedDict):
     firebase:         dict
     news_filter:      Any          # news_filter.NewsFilter
     guardrails:       Any          # guardrails.Guardrails
+    orders:           Any          # orders.OrderBook (limit entries)
 
 
 def _abort(state: BraveState, reason: str) -> BraveState:
@@ -191,8 +192,19 @@ def node_execute(state: BraveState) -> BraveState:
     signal = state["signal"]
     log.info(f"[EXECUTE] Placing {signal['direction']} on {symbol}...")
 
-    result = place_order(symbol, signal, state["config"],
-                         comment=f"Brave {signal.get('signal_id', '')}")
+    is_limit = signal.get("order_type") == "limit"
+    if is_limit:
+        book = state.get("orders")
+        if book is None:
+            result = {"ok": False, "ticket": 0, "price": None, "lot": None,
+                      "error": "Order book not available — limit entry refused"}
+        else:
+            result = place_limit(symbol, signal, comment=f"Brave {signal.get('signal_id', '')}")
+            if result["ok"]:
+                book.add(result["ticket"], symbol, signal, result["lot"], result["digits"])
+    else:
+        result = place_order(symbol, signal, state["config"],
+                             comment=f"Brave {signal.get('signal_id', '')}")
 
     alerts_ref = state.get("firebase", {}).get("alerts_ref")
     if alerts_ref is not None:
@@ -247,7 +259,7 @@ def _steps(state: BraveState) -> BraveState:
 # ── Entry point ───────────────────────────────────────────────────────
 def run_pipeline(symbol: str, config: dict, firebase: dict,
                     pair_status: str = "ACTIVE", news_filter=None,
-                    guardrails=None) -> BraveState:
+                    guardrails=None, orders=None) -> BraveState:
     """Called by bot.py for each symbol on each new M1 bar. Never raises."""
     initial: BraveState = {
         "symbol":       symbol,
@@ -268,6 +280,7 @@ def run_pipeline(symbol: str, config: dict, firebase: dict,
         "firebase":     firebase or {},
         "news_filter":  news_filter,
         "guardrails":   guardrails,
+        "orders":       orders,
     }
 
     try:
@@ -345,4 +358,7 @@ def _outcome_label(state: BraveState) -> str:
         return "NEWS_BLOCKED"
     if not state.get("risk_ok"):
         return "RISK_FAIL"
-    return "EXECUTED" if state.get("executed") else "EXECUTION_FAILED"
+    if not state.get("executed"):
+        return "EXECUTION_FAILED"
+    # A limit entry is not a trade until it fills (orders.py updates the row then)
+    return "ORDER_PLACED" if (state.get("signal") or {}).get("order_type") == "limit" else "EXECUTED"

@@ -419,3 +419,18 @@ spread logged every minute in UK session hours for 5 trading days
 spread; the "target ≥ 4 × spread" rule uses spread + round-trip commission in
 pips (as the owner's 0.56 figure did). **Status:** scripts built; measuring
 not started.
+
+### D38 — Implementation choices in steps 4 (limit orders) to 9 (Agent)
+Made within D30–D36 and the Firebase contract; each can be overruled.
+- **Limit orders (step 4, `src/orders.py`).** A setup marked `order_type:
+  "limit"` (strategy v1, D33) is entered with a BUY/SELL LIMIT at the zone's
+  near edge, stop and target attached. The current strategy (`strategy.py`)
+  still sends market orders: its rules are unchanged until step 12. The bot
+  cancels a pending order when the bot is stopped, any guardrail blocks new
+  trades, the UK window ends, a news blackout starts or the calendar is down,
+  the zone fails (a closed bar on its timeframe beyond the far edge), or the
+  trend changes. The trend check needs a trend source; none is wired until
+  strategy v1 exists, so it is built and tested but inactive. Orders are sent
+  `ORDER_TIME_DAY`, so the broker removes any order the bot failed to cancel
+  at the end of the server day. Orders and fills are recorded in
+  `logs/<account>/orders.json`; events in `activity.jsonl`.
