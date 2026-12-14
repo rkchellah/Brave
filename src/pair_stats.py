@@ -1,21 +1,19 @@
 """
-pair_stats.py — per-pair performance and the rule that prunes losing pairs.
+pair_stats.py — per-pair performance, and the owner's manual pair switch.
 
-The bot starts on every forex pair the account can trade. Each closed trade adds
-an R multiple to its pair's record; once a pair has PRUNE_MIN_TRADES closed
-trades, it is disabled if its expectancy or profit factor is below threshold:
+Pruning is OFF (D14, decision A): the bot never disables a pair by itself — it
+would change the rules mid-test. Per-pair stats are kept for review:
 
-    expectancy_r   = mean R per trade               (must be >= PRUNE_MIN_EXPECTANCY_R)
-    profit_factor  = sum of winning R / |sum losing R|   (must be >= PRUNE_MIN_PROFIT_FACTOR)
+    expectancy_r   = mean R per trade
+    profit_factor  = sum of winning R / |sum losing R|
 
-Disabled pairs are still evaluated and logged (pair_status=DISABLED in the
-evaluation log) but never traded, so the data keeps showing what they would
-have offered. Re-enabling is a deliberate act:
+The owner can still switch a pair off and on by hand:
 
-    python src/bot.py --enable EURJPY
+    python src/bot.py --disable EURUSD
+    python src/bot.py --enable EURUSD
 
-Re-enabling resets the pair's window: only trades taken after that moment
-count, so a pair is not judged again on the record that disabled it.
+A disabled pair is still evaluated and logged but never traded. Re-enabling
+resets the pair's window: only trades taken after that moment count.
 
 Stats are also scoped to the current strategy version — trades taken under
 different rules are different experiments and are never pooled.
@@ -33,12 +31,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from config import (
-    LOG_DIR,
-    PRUNE_MIN_EXPECTANCY_R,
-    PRUNE_MIN_PROFIT_FACTOR,
-    PRUNE_MIN_TRADES,
-)
+from config import LOG_DIR
 from strategy import STRATEGY_NAME, STRATEGY_VERSION
 from trade_logger import closed_trades
 
@@ -85,19 +78,6 @@ def compute_stats(rows: list[dict]) -> dict:
     }
 
 
-def fails_threshold(stats: dict) -> str | None:
-    """The reason a pair with enough trades should be disabled, or None."""
-    if stats["trades"] < PRUNE_MIN_TRADES:
-        return None
-    if stats["expectancy_r"] is not None and stats["expectancy_r"] < PRUNE_MIN_EXPECTANCY_R:
-        return (f"expectancy {stats['expectancy_r']:+.3f}R < {PRUNE_MIN_EXPECTANCY_R:+.3f}R "
-                f"over {stats['trades']} trades")
-    pf = stats["profit_factor"]
-    if pf is not None and pf < PRUNE_MIN_PROFIT_FACTOR:
-        return f"profit factor {pf:.2f} < {PRUNE_MIN_PROFIT_FACTOR:.2f} over {stats['trades']} trades"
-    return None
-
-
 class PairBook:
     """Status and performance of every pair in the trading universe."""
 
@@ -137,11 +117,8 @@ class PairBook:
         self._save()
 
     # ── Performance ───────────────────────────────────────────────────
-    def refresh(self) -> list[tuple[str, str]]:
-        """
-        Recompute stats from trade_log.csv and disable pairs that fail.
-        Returns [(symbol, reason)] for pairs disabled by this call.
-        """
+    def refresh(self) -> None:
+        """Recompute stats from trade_log.csv. Never disables a pair (pruning off, D14)."""
         rows = [r for r in closed_trades() if r.get("strategy") == STRATEGY_TAG]
         by_symbol: dict[str, list[dict]] = {}
         for row in rows:
@@ -153,23 +130,11 @@ class PairBook:
 
         self.stats = {sym: compute_stats(by_symbol.get(sym, [])) for sym in self.state}
 
-        disabled: list[tuple[str, str]] = []
-        for sym, stats in self.stats.items():
-            if not self.is_active(sym):
-                continue
-            reason = fails_threshold(stats)
-            if reason:
-                self.disable(sym, reason)
-                disabled.append((sym, reason))
-                log.warning(f"Pair book: {sym} DISABLED — {reason}")
-        return disabled
-
     def verdict(self, symbol: str) -> str:
         """collecting / passing / disabled — what the app shows per pair."""
         if not self.is_active(symbol):
             return "disabled"
-        stats = self.stats.get(symbol) or {"trades": 0}
-        return "passing" if stats["trades"] >= PRUNE_MIN_TRADES else "collecting"
+        return "collecting"
 
     def snapshot(self) -> dict:
         """Everything the app needs, keyed by symbol (Firebase-safe keys)."""
@@ -190,8 +155,7 @@ class PairBook:
         if not self.stats:
             self.refresh()
         header = f"{'PAIR':<12}{'STATUS':<10}{'TRADES':>7}{'WIN%':>7}{'EXP R':>8}{'PF':>7}{'PNL':>10}  REASON"
-        lines = [f"Strategy {STRATEGY_TAG} — prune after {PRUNE_MIN_TRADES} trades if "
-                 f"expectancy < {PRUNE_MIN_EXPECTANCY_R}R or PF < {PRUNE_MIN_PROFIT_FACTOR}", header]
+        lines = [f"Strategy {STRATEGY_TAG} — pruning off (D14); pairs change only by hand", header]
 
         def key(item):
             s = self.stats.get(item[0]) or {}

@@ -108,8 +108,11 @@ def profit_factor(nets: list[float]) -> float | None:
     return None if losses == 0 else round(wins / losses, 2)
 
 
-def max_drawdown_pct(start_balance: float, nets: list[float]) -> float:
-    """Worst peak-to-trough of closed-trade equity, as a fraction of the peak."""
+def max_drawdown_pct(start_balance: float | None, nets: list[float]) -> float | None:
+    """Worst peak-to-trough of closed-trade equity, as a fraction of the peak.
+    None when the version has no start balance (not registered: observe-only)."""
+    if start_balance is None:
+        return None
     equity = peak = float(start_balance)
     worst = 0.0
     for n in nets:

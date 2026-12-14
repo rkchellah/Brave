@@ -4,7 +4,7 @@
 
 **Where things stand (2026-12-14, end of day).** Bot steps 6b–9 plus the
 owner's D38 corrections are built and tested with faked MT5 and Firebase
-(220 tests). **Nothing has run against MT5 or Firebase yet.** The app still
+(241 tests). **Nothing has run against MT5 or Firebase yet.** The app still
 runs on mock data (`DATA_SOURCE='mock'`). Branch `v4`, pushed.
 
 The bot starts in **observe-only mode** (`OBSERVE_ONLY`, default true): it
@@ -39,14 +39,25 @@ Built:
   (`src/servertime.py`).
 - Choices and corrections: D38 in decision.md.
 
+First observe-only run on ECN (67322577, $100), 2026-12-14: started, Firebase
+connected, server clock fit the model. Fixed after it (D38): daily baseline
+0.00 (deposit counted), 31 pairs instead of the approved 4, pruning banner,
+password fingerprint in the log, version registered while observing,
+cleanup output. The terminal's AutoTrading was off (health DEGRADED); that
+does not matter in observe-only.
+
+Pairs (step 10): EURUSD, USDJPY, GBPUSD, USDCAD only, pruning off (D14).
+
 Open items, in order:
 1. Owner: `.env` has `MT5_LOGIN=67322577` (the data path depends on it).
 2. Owner: deploy `firebase.database.rules.json` (per-account paths +
    `activity/at` index), then `python src/bot.py --cleanup-firebase`.
-3. First observe-only run on the ECN demo: check every node in Firebase
-   against the contract, the startup line "Server clock fits New York + 7 h",
-   and that the 3 manual ECN trades are left alone (exits only touch the
-   bot's magic number).
+3. Second observe-only run on the ECN demo: the log should say "UTC day …
+   starts at 100.00" once; universe = the 4 majors; check every node in
+   Firebase against the contract, and that manual ECN trades are left alone
+   (exits only touch the bot's magic number). Optional: delete the
+   1.0-baseline entry in `logs/accounts/67322577/versions.json` from the
+   first run (harmless; it is never used on ECN).
 4. Check deal times: compare an MT5 deal time from a manual ECN trade with
    when it was placed. `servertime.py` assumes deals use the same clock as
    bars and ticks (not yet verified).

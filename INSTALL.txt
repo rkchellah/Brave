@@ -132,12 +132,9 @@ The bot does not keep the broker password unless you ask it to. At startup it pr
      MT5 login [12345678]:            <- Enter accepts the config.py default
      MT5 server [RoboForex-Demo]:     <- Enter accepts the config.py default
      MT5 password (hidden):           <- not echoed
-     Password fingerprint: 041950108311
      Remember on this PC for 12 hours? [Y/n]:
 
-The fingerprint is a salted SHA-256 of the password, truncated. It cannot be
-turned back into the password; it exists so you can confirm you typed the same
-password as the previous run (the same line appears in the log).
+Nothing about the password (not even a hash of it) is shown or logged.
 
 Answer Y and restarts (including after Ctrl+C) skip the prompt until the session
 expires. It is encrypted with Windows DPAPI — readable only by your Windows user on
@@ -198,7 +195,7 @@ Useful commands:
 & ".\.venv\Scripts\python.exe" src/bot.py --pairs          # per-pair performance
 & ".\.venv\Scripts\python.exe" src/bot.py --halt           # stop new trades
 & ".\.venv\Scripts\python.exe" src/bot.py --resume         # start again
-& ".\.venv\Scripts\python.exe" src/bot.py --enable EURJPY   # re-enable a pruned pair
+& ".\.venv\Scripts\python.exe" src/bot.py --enable USDCAD   # re-enable a pair you disabled by hand
 ```
 
 ---
@@ -232,8 +229,8 @@ retry — the bot makes 3 attempts before giving up.
 
 **`MT5 login failed`**
 Wrong login/password/server. The log line above it names the source
-(`terminal prompt`, `saved session` or `environment`) and shows the
-password fingerprint — compare it with a run that worked to see if you mistyped.
+(`terminal prompt`, `saved session` or `environment`), login and server. If
+those are right, retype the password.
 
 **`Broker credentials incomplete`**
 The bot had no terminal to prompt on and no usable stored credentials. Run it from a

@@ -112,8 +112,8 @@ commission (opening and closing deal) + swap (D25).
 |---|---|---|---|
 | `strategy_version` | string | e.g. `"1"` | 8 |
 | `fingerprint` | string | Short hash, e.g. `"a3f9c2"` (D18) | 8b |
-| `started_at` | ISO | First trade of this version | 8 |
-| `start_balance` | number | Balance when the version started. Home shows "since start" from this | 8 |
+| `started_at` | ISO \| null | First trade of this version; `null` before it | 8 |
+| `start_balance` | number \| null | Balance when the version started. Home shows "since start" from this. `null` while `bot_status.observe_only` (no version is registered in observe-only) | 8 |
 | `trades_closed` / `trades_target` | int | 63 / 100 | 8 |
 | `wins` / `losses` | int | A loss is net < $0; a win is net ≥ $0 (D29) | 8 |
 | `net` | number | Sum of net P&L | 8 |
@@ -121,7 +121,7 @@ commission (opening and closing deal) + swap (D25).
 | `profit_factor_target` | number | 1.30 | 8 |
 | `profit_factor_without_best` | number \| null | D27 check | 8 |
 | `avg_win` / `avg_loss` | number \| null | Mean net of wins / of losses (avg_loss is negative) | 8 |
-| `max_drawdown_pct` | fraction | Worst peak-to-trough of closed-trade equity for this version | 8 |
+| `max_drawdown_pct` | fraction \| null | Worst peak-to-trough of closed-trade equity for this version; `null` without a `start_balance` | 8 |
 | `expectancy_r` | number \| null | R kept alongside money (D17) | ✅ (per pair today) |
 | `verdict` | string | `collecting` (< 100 trades), `passed`, `failed`, `halted` (drawdown halt ends the version, D29) | 8 |
 

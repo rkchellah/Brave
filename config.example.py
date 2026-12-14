@@ -136,9 +136,12 @@ MT5_PASSWORD = os.getenv("MT5_PASSWORD", "")
 # There is no MANUAL mode: every signal that passes the news blackout and the
 # risk checks is executed. DEMO accounts only (safety.py).
 #
-# SYMBOLS=ALL trades every forex pair the MT5 account offers; pair pruning
-# (below) then narrows it to what performs. A comma list restricts the universe.
-SYMBOLS               = _list("SYMBOLS", ["ALL"])
+# Step 10 / D14: a fixed list of majors (brave-strategy-v1.md). No metals or
+# crosses unless the owner approves; APPROVED_PAIRS changes only with that
+# approval. SYMBOLS may narrow the list, never widen it. Final list after the
+# levers report.
+APPROVED_PAIRS        = ("EURUSD", "USDJPY", "GBPUSD", "USDCAD")
+SYMBOLS               = _list("SYMBOLS", list(APPROVED_PAIRS))
 LOT_SIZE              = _float("LOT_SIZE", 0.01)             # absolute ceiling per order
 # One position (or pending order) per pair is fixed by D32 — guardrails.MAX_POSITIONS_PER_PAIR
 MAX_OPEN_TOTAL        = _int("MAX_OPEN_TOTAL", 5)            # across all symbols — caps correlated exposure
@@ -160,13 +163,6 @@ PAIR_COOLDOWN_MIN     = _int("PAIR_COOLDOWN_MIN", 15)         # D32: no new entr
 # ECN account: the bot refuses to start there with OBSERVE_ONLY=false.
 OBSERVE_ONLY          = _bool("OBSERVE_ONLY", True)
 
-# ── Pair pruning ──────────────────────────────────────────────────────
-# After PRUNE_MIN_TRADES closed trades a pair is disabled if its mean R per
-# trade or its profit factor is below these. Re-enable: python src/bot.py --enable SYMBOL
-PRUNE_MIN_TRADES        = _int("PRUNE_MIN_TRADES", 30)
-PRUNE_MIN_EXPECTANCY_R  = _float("PRUNE_MIN_EXPECTANCY_R", 0.0)
-PRUNE_MIN_PROFIT_FACTOR = _float("PRUNE_MIN_PROFIT_FACTOR", 1.0)
-
 # ── Logging ───────────────────────────────────────────────────────────
 # D35: one folder per account, so a second account can never mix its files
 # with this one. MT5_LOGIN is required (validate_config); the bot refuses to
@@ -186,12 +182,14 @@ def validate_config() -> list[str]:
         errors.append("MT5_LOGIN must be set: it names the account's log folder and Firebase path (D35)")
     if not SYMBOLS:
         errors.append("SYMBOLS is empty")
+    unapproved = [s for s in SYMBOLS if s not in APPROVED_PAIRS]
+    if unapproved:
+        errors.append(f"SYMBOLS has {', '.join(unapproved)}: only the approved majors "
+                      f"{', '.join(APPROVED_PAIRS)} may trade (owner approval needed for others)")
     if not 0 < LOT_SIZE <= 1.0:
         errors.append(f"LOT_SIZE={LOT_SIZE} must be > 0 and <= 1.0")
     if MAX_OPEN_TOTAL < 1:
         errors.append(f"MAX_OPEN_TOTAL={MAX_OPEN_TOTAL} must be at least 1")
-    if PRUNE_MIN_TRADES < 1:
-        errors.append(f"PRUNE_MIN_TRADES={PRUNE_MIN_TRADES} must be at least 1")
     if not 0 < RISK_PER_TRADE_PCT <= 0.05:
         errors.append(f"RISK_PER_TRADE_PCT={RISK_PER_TRADE_PCT} must be > 0 and <= 0.05 (5%)")
     if not 0 < DAILY_LOSS_LIMIT_PCT <= 0.20:
@@ -225,7 +223,4 @@ def validate_config() -> list[str]:
         warnings.append(f"Firebase credentials file not found: {FIREBASE_CREDENTIALS}")
     if "MT5_PASSWORD" in _DOTENV_KEYS:
         warnings.append("MT5_PASSWORD is set in .env — remove it; use the prompt or a real env var")
-    if PRUNE_MIN_TRADES < 20:
-        warnings.append(f"PRUNE_MIN_TRADES={PRUNE_MIN_TRADES} — very few trades to judge a pair on; "
-                        "expect pairs to be dropped on noise")
     return warnings

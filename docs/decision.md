@@ -126,7 +126,12 @@ rulebook for v4. Where it conflicts with D5–D7 above, the plan wins.
 **Decision:** a fixed `SYMBOLS` list. First measure the average spread of each
 major on the RoboForex demo and propose the 3–4 lowest. Auto-disabling pairs
 is turned off (it would change the rules mid-test); per-pair stats stay for the
-dashboard. **Status:** not built yet (build step 8).
+dashboard. **Status:** built 2026-12-14 (step 10). `config.APPROVED_PAIRS` =
+EURUSD, USDJPY, GBPUSD, USDCAD (owner, for now; final list after the levers
+report); no metals or crosses unless the owner approves. `SYMBOLS=ALL` is gone
+and any pair outside the approved list stops the bot at startup. Automatic
+pruning and the `PRUNE_*` settings are removed; `--disable`/`--enable` by hand
+remain.
 
 ### D15 — News: calendar blackout gates; DeepSeek is dashboard-only (Owner) — supersedes D5
 **Decision:** trading uses the ForexFactory blackout only. If the calendar
@@ -501,3 +506,23 @@ Made within D30–D36 and the Firebase contract; each can be overruled.
   **deal times are assumed to use the same clock** — the owner's manual ECN
   trades are the check. The bot logs a warning at startup if a fresh tick does
   not fit the model.
+- **First observe-only run on ECN (2026-12-14), fixes.**
+  - Daily baseline was 0.00: the rebuild subtracted the $100 deposit made
+    today. Now only buy/sell deals (trading P/L incl. commission, swap, fee)
+    are subtracted; no deals today → the current balance. A saved baseline
+    ≤ 0 is recomputed once; a rebuilt one ≤ 0 falls back to current equity.
+    It is saved with the date, so computed and logged once per UTC day (the
+    0.00 value was being recomputed and logged every second).
+  - No strategy version is registered in observe-only (`stats.version`
+    then has `start_balance` and `max_drawdown_pct` = null). The run's
+    `versions.json` entry for 1.0-baseline was left in place, not deleted.
+  - Password fingerprint removed from the prompt, the log and the code.
+  - Log file: `logs/accounts/<login>/brave_bot.log`, rotating at midnight,
+    7 kept. It was written on the first run, but via `basicConfig`, which
+    does nothing if anything configured logging first; the handlers are now
+    attached directly and the startup log names the file.
+  - `--cleanup-firebase` says "Deleted" only for a node that existed
+    ("Not present" otherwise), and also clears the account path's old
+    `alerts`, `market_status`, `pair_performance`.
+  - Agent: market "open" check compared the server-time tick with the PC
+    clock; it now uses server time.

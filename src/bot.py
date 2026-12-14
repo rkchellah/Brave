@@ -2,13 +2,13 @@
 bot.py — Brave v4 runtime.
 
 Owns everything around the trading pipeline (pipeline.py): MT5 and Firebase connections,
-the trading universe, pair pruning, health checks and the main loop. The
+the trading universe, health checks and the main loop. The
 trading decision lives in pipeline.py and strategy.py; order placement in
 trade_executor.py.
 
-The bot trades every forex pair the account offers (SYMBOLS=ALL), evaluates
-each one on every closed M1 bar, and lets pair_stats.py disable pairs whose
-results don't hold up. The phone app monitors, and can STOP and START new
+The bot trades a fixed list of approved majors (config.APPROVED_PAIRS, D14 /
+step 10) and evaluates each one on every closed M1 bar. Pruning is off: no
+pair is disabled automatically (pair_stats.py keeps per-pair stats). The phone app monitors, and can STOP and START new
 trades (control.py, D22). START never clears a guardrail halt (guardrails.py).
 
 DEMO accounts only: the bot refuses to start, to evaluate and to send an
@@ -17,8 +17,7 @@ order on any other account type (safety.py).
 Main loop:
     every second   fast status (balance/equity/positions) for the app;
                    guardrails track the day's start and the peak equity
-    every 15 s     back-fill exits of closed trades → R multiple → pair stats
-                   → disable failing pairs → publish pair_performance
+    every 15 s     back-fill exits of closed trades → ledger, per-pair stats
     each new M1    (2 s after the bar closes) guardrail status, then the pipeline
                    on every open pair — skipped while STOPPED. A guardrail
                    block does not skip it: setups are still detected and
@@ -56,6 +55,7 @@ from firebase_admin import credentials, db
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from config import (  # noqa: E402
+    APPROVED_PAIRS,
     FIREBASE_CREDENTIALS,
     FIREBASE_DATABASE_URL,
     LOG_DIR,
@@ -65,9 +65,6 @@ from config import (  # noqa: E402
     MT5_PASSWORD,
     MT5_SERVER,
     OBSERVE_ONLY,
-    PRUNE_MIN_EXPECTANCY_R,
-    PRUNE_MIN_PROFIT_FACTOR,
-    PRUNE_MIN_TRADES,
     RISK_PER_TRADE_PCT,
     SYMBOLS,
     USER_ID,
@@ -86,7 +83,7 @@ import publisher as pub  # noqa: E402
 import version as version_module  # noqa: E402
 from ledger import Ledger, close_from_deals, today_stats, version_stats  # noqa: E402
 import sessions  # noqa: E402
-from servertime import clock_matches, to_utc  # noqa: E402
+from servertime import clock_matches, to_server_epoch, to_utc  # noqa: E402
 from trade_executor import MAGIC_NUMBER, close_position  # noqa: E402
 from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
@@ -108,6 +105,29 @@ OBSOLETE_FIREBASE_NODES = ("pending_signals", "brave_config", "bot_config", "mt5
                            "market_status", "pair_performance", "strategy")
 
 
+# Pre-contract nodes that step 9 stopped writing under the account path.
+OBSOLETE_ACCOUNT_NODES = ("alerts", "market_status", "pair_performance")
+
+
+def cleanup_obsolete_nodes(ref) -> list[str]:
+    """
+    Delete the obsolete nodes that exist; report each one. "Deleted" only for a
+    node that was there (a shallow read, so no node is downloaded whole).
+    """
+    paths = ([(f"users/{USER_ID}/{n}", f"users/<uid>/{n}") for n in OBSOLETE_FIREBASE_NODES]
+             + [(f"{firebase_base()}/{n}", f"users/<uid>/accounts/{MT5_LOGIN}/{n}")
+                for n in OBSOLETE_ACCOUNT_NODES])
+    lines = []
+    for path, shown in paths:
+        node = ref(path)
+        if node.get(shallow=True) is None:
+            lines.append(f"Not present: {shown}")
+            continue
+        node.delete()
+        lines.append(f"Deleted {shown}")
+    return lines
+
+
 def firebase_base() -> str:
     """D35: every node the bot writes or reads lives under the account's own path."""
     return f"users/{USER_ID}/accounts/{MT5_LOGIN}"
@@ -126,8 +146,15 @@ _console = logging.StreamHandler()
 _console.setLevel(logging.INFO)
 _console.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
 
-logging.basicConfig(level=logging.INFO, handlers=[_log_handler, _console])
+# Attached to the root logger directly: basicConfig() silently does nothing if
+# anything imported earlier already configured logging, which would leave the
+# bot with no log file (owner, 2026-12-14: the file must always be written).
+_root = logging.getLogger()
+_root.setLevel(logging.INFO)
+for _h in (_log_handler, _console):
+    _root.addHandler(_h)
 log = logging.getLogger(__name__)
+log.info(f"Log file: {_log_handler.baseFilename} (rotates at midnight, 7 days kept)")
 
 
 _TIMEFRAMES = {"M1": "TIMEFRAME_M1", "M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15", "H1": "TIMEFRAME_H1"}
@@ -137,6 +164,16 @@ def _last_closed_close(symbol: str, timeframe: str) -> float | None:
     """Close of the last closed bar on the zone's timeframe (position 1 = last closed)."""
     rates = mt5.copy_rates_from_pos(symbol, getattr(mt5, _TIMEFRAMES[timeframe]), 1, 1)
     return None if rates is None or len(rates) == 0 else float(rates[0]["close"])
+
+
+def _find_symbol(pair: str):
+    """The broker's symbol for a pair: exact name, else the one symbol with those currencies."""
+    info = mt5.symbol_info(pair)
+    if info is not None:
+        return info
+    matches = [s for s in (mt5.symbols_get(f"*{pair}*") or ())
+               if f"{s.currency_base}{s.currency_profit}" == pair]
+    return matches[0] if len(matches) == 1 else None
 
 
 class BaselineOnEcnRefused(RuntimeError):
@@ -202,17 +239,7 @@ class BraveBot:
         if not self._init_mt5():
             raise RuntimeError("MT5 initialization failed — see log for details")
 
-        # D18: a version's rules may not change without a new STRATEGY_VERSION
-        account = mt5.account_info()
-        self.fingerprint = version_module.fingerprint()
-        self.version_info = version_module.register(STRATEGY_VERSION, account.balance if account else 0.0,
-                                                    fp=self.fingerprint)
-        log.info(f"Strategy {STRATEGY_VERSION} fingerprint {self.fingerprint} "
-                 f"(first started {self.version_info['first_start']})")
-
-        refusal = entry_refusal(account, STRATEGY_VERSION, OBSERVE_ONLY) if account else None
-        if refusal and not OBSERVE_ONLY:
-            raise BaselineOnEcnRefused(f"{refusal}. Set OBSERVE_ONLY=true in .env, or deploy strategy v1.")
+        self._register_version(mt5.account_info())
         if OBSERVE_ONLY:
             log.warning("OBSERVE-ONLY: exits, order management and publishing run; no strategy is "
                         "called and no new orders are sent (OBSERVE_ONLY=false to trade)")
@@ -271,11 +298,7 @@ class BraveBot:
             )
             return False
 
-        fingerprint = mt5_credentials.password_fingerprint(login, server, password)
-        log.info(
-            f"MT5 credentials source: {source} | Login: {login} | Server: {server} "
-            f"| Password fingerprint: {fingerprint}"
-        )
+        log.info(f"MT5 credentials source: {source} | Login: {login} | Server: {server}")
 
         login_rejected = False
         for attempt in range(1, self.MT5_RETRY_ATTEMPTS + 1):
@@ -437,27 +460,26 @@ class BraveBot:
 
     def _discover_symbols(self) -> list[str]:
         """
-        SYMBOLS=ALL → every symbol the broker prices as forex and allows full
-        trading on. Otherwise the configured list, minus anything not tradable.
-        Each symbol is registered with the news filter by its real base/profit
-        currencies, so broker suffixes and crosses are covered.
+        The configured SYMBOLS (approved majors only, checked by validate_config),
+        minus anything not tradable. A broker name with a suffix (EURUSD.r) is
+        found by its base/profit currencies; it must still be the approved pair.
+        Each symbol is registered with the news filter by its real currencies.
         """
-        forex_modes = {
-            getattr(mt5, "SYMBOL_CALC_MODE_FOREX", 0),
-            getattr(mt5, "SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE", 5),
-        }
-        if SYMBOLS == ["ALL"]:
-            candidates = [s for s in (mt5.symbols_get() or ())
-                          if s.trade_calc_mode in forex_modes]
-        else:
-            candidates = [mt5.symbol_info(name) for name in SYMBOLS]
-            missing = [n for n, s in zip(SYMBOLS, candidates) if s is None]
-            if missing:
-                log.warning(f"Configured symbols not on this account: {', '.join(missing)}")
-            candidates = [s for s in candidates if s is not None]
+        candidates, missing = [], []
+        for name in SYMBOLS:
+            info = _find_symbol(name)
+            if info is None:
+                missing.append(name)
+            else:
+                candidates.append(info)
+        if missing:
+            log.warning(f"Configured symbols not on this account: {', '.join(missing)}")
 
         universe = []
         for info in candidates:
+            if f"{info.currency_base}{info.currency_profit}" not in APPROVED_PAIRS:
+                log.error(f"{info.name} is {info.currency_base}{info.currency_profit}, not an approved pair — skipped")
+                continue
             if info.trade_mode != mt5.SYMBOL_TRADE_MODE_FULL:
                 continue
             if not info.visible and not mt5.symbol_select(info.name, True):
@@ -486,7 +508,8 @@ class BraveBot:
                     status[symbol] = "UNAVAILABLE"
                 elif info.trade_mode == mt5.SYMBOL_TRADE_MODE_FULL:
                     tick = mt5.symbol_info_tick(symbol)
-                    fresh = tick and (datetime.now().timestamp() - tick.time) < 300
+                    # tick.time is server time (New York + 7 h), not UTC
+                    fresh = tick and (to_server_epoch(datetime.now(timezone.utc)) - tick.time) < 300
                     status[symbol] = "OPEN" if fresh else "CLOSED"
                 else:
                     status[symbol] = "CLOSED"
@@ -699,6 +722,27 @@ class BraveBot:
         except Exception as e:
             log.error(f"Exit manager error: {e}")
 
+    def _register_version(self, account) -> None:
+        """Refuse 1.0-baseline on ECN; register the strategy version unless observe-only."""
+        refusal = entry_refusal(account, STRATEGY_VERSION, OBSERVE_ONLY) if account else None
+        if refusal and not OBSERVE_ONLY:
+            raise BaselineOnEcnRefused(f"{refusal}. Set OBSERVE_ONLY=true in .env, or deploy strategy v1.")
+
+        # D18: a version's rules may not change without a new STRATEGY_VERSION.
+        # Observe-only trades nothing, so no version is registered (owner, 2026-12-14):
+        # a version's start balance and first start are set by its first trading run.
+        self.fingerprint = version_module.fingerprint()
+        if OBSERVE_ONLY:
+            self.version_info = {"start_balance": None, "first_start": None, "registered": False}
+            log.info(f"Strategy {STRATEGY_VERSION} fingerprint {self.fingerprint} — not registered "
+                     "(observe-only)")
+        else:
+            self.version_info = version_module.register(STRATEGY_VERSION,
+                                                        account.balance if account else 0.0,
+                                                        fp=self.fingerprint)
+            log.info(f"Strategy {STRATEGY_VERSION} fingerprint {self.fingerprint} "
+                     f"(first started {self.version_info['first_start']})")
+
     def _check_server_clock(self) -> None:
         """servertime assumes server time = New York + 7 h; warn if a fresh tick disagrees."""
         now = datetime.now(timezone.utc)
@@ -746,8 +790,7 @@ class BraveBot:
         try:
             if self._backfill_closed_fills():
                 self.pairs.reload()
-                for symbol, reason in self.pairs.refresh():
-                    self._push_alert({"alert_type": "PAIR_DISABLED", "symbol": symbol, "error": reason})
+                self.pairs.refresh()
                 self._publish_pair_performance()
         except Exception as e:
             log.debug(f"Reconcile failed: {e}")
@@ -993,8 +1036,6 @@ class BraveBot:
         log.info(f"{BOT_VERSION} | {Strategy.NAME} {Strategy.VERSION} | M15+M5 analysis, M1 execution")
         log.info(f"Universe: {len(self.universe)} pairs | "
                  f"active: {sum(self.pairs.is_active(s) for s in self.universe)}")
-        log.info(f"Pruning: after {PRUNE_MIN_TRADES} trades if expectancy < {PRUNE_MIN_EXPECTANCY_R}R "
-                 f"or PF < {PRUNE_MIN_PROFIT_FACTOR}")
         lim = self.guardrails.limits
         log.info(f"Risk: {RISK_PER_TRADE_PCT:.1%}/trade, 1/pair + {lim.pair_cooldown_min}-min cooldown, "
                  f"{MAX_OPEN_TOTAL} total")
@@ -1105,9 +1146,8 @@ def _cli(argv: list[str]) -> bool:
         if not firebase_admin._apps:
             firebase_admin.initialize_app(credentials.Certificate(FIREBASE_CREDENTIALS),
                                           {"databaseURL": FIREBASE_DATABASE_URL})
-        for node in OBSOLETE_FIREBASE_NODES:
-            db.reference(f"users/{USER_ID}/{node}").delete()
-            print(f"Deleted users/<uid>/{node}")
+        for line in cleanup_obsolete_nodes(db.reference):
+            print(line)
         return True
 
     return False

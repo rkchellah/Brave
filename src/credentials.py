@@ -15,11 +15,8 @@ file on another machine, cannot decrypt it. It lives outside the repo in
 login with it fails, and can be cleared with `python src/bot.py --logout`.
 Set MT5_SESSION_HOURS=0 to disable saving entirely.
 
-What *is* hashed is the fingerprint: a salted SHA-256 of the password, printed
-as 12 hex characters. It lets the operator confirm they typed the same password
-as the previous run without the password itself appearing on screen or in the
-log, and it is short and salted with login+server, so it is not a crackable
-hash of the secret.
+Nothing derived from the password (no hash, no fingerprint) is printed or
+logged (owner, 2026-12-14).
 
 Resolution order used by the bot:
     1. MT5_LOGIN / MT5_PASSWORD / MT5_SERVER environment variables (all three)
@@ -31,7 +28,6 @@ Resolution order used by the bot:
 
 import ctypes
 import getpass
-import hashlib
 import json
 import os
 import sys
@@ -39,12 +35,6 @@ import time
 from pathlib import Path
 
 MT5Credentials = tuple[int, str, str, str]  # (login, password, server, source)
-
-
-def password_fingerprint(login: int, server: str, password: str) -> str:
-    """Short salted digest of a password — safe to log, not reversible."""
-    salt = f"{login}|{server.strip().lower()}|".encode("utf-8")
-    return hashlib.sha256(salt + password.encode("utf-8")).hexdigest()[:12]
 
 
 def env_credentials() -> MT5Credentials | None:
@@ -97,8 +87,6 @@ def prompt_credentials(
     login = _prompt_login(default_login, max_attempts)
     server = _prompt_server(default_server, max_attempts)
     password = _prompt_password(max_attempts)
-
-    print(f" Password fingerprint: {password_fingerprint(login, server, password)}")
 
     if hours > 0 and session_supported():
         answer = input(f" Remember on this PC for {_fmt_hours(hours)}? [Y/n]: ").strip().lower()

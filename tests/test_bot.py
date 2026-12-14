@@ -340,3 +340,127 @@ def test_no_alert_when_flat_at_midnight(tmp_path):
     later = [_pos(3, datetime(2026, 12, 15, 0, 0, 30, tzinfo=timezone.utc))]
     assert exits.check_midnight(later, now, 234000, lambda *a, **k: got.append(a), tmp_path / "m.json") == []
     assert got == []
+
+
+# ── Observe-run fixes (2026-12-14) ────────────────────────────────────
+def test_discover_symbols_only_approved_and_finds_suffix(bot, mt5, monkeypatch):
+    info = lambda name, base, quote: SimpleNamespace(name=name, currency_base=base, currency_profit=quote,
+                                                     trade_mode=4, visible=True)
+    broker = {"EURUSD.r": info("EURUSD.r", "EUR", "USD"), "USDJPY": info("USDJPY", "USD", "JPY")}
+    mt5.SYMBOL_TRADE_MODE_FULL = 4
+    mt5.symbol_info = lambda n: broker.get(n)
+    mt5.symbols_get = lambda pattern=None: [s for n, s in broker.items() if pattern.strip("*") in n]
+    monkeypatch.setattr(bot_module, "SYMBOLS", ["EURUSD", "USDJPY", "GBPUSD"])
+    assert bot._discover_symbols() == ["EURUSD.r", "USDJPY"]
+
+
+def test_pairs_are_never_disabled_automatically(tmp_path, monkeypatch):
+    import pair_stats
+    rows = [{"strategy": pair_stats.STRATEGY_TAG, "symbol": "EURUSD", "r_multiple": "-1", "pnl": "-1",
+             "timestamp": f"2026-12-14T10:{m:02d}:00+00:00"} for m in range(50)]
+    monkeypatch.setattr(pair_stats, "closed_trades", lambda: rows)
+    book = pair_stats.PairBook(tmp_path / "p.json")
+    book.sync_universe(["EURUSD"])
+    book.refresh()
+    assert book.is_active("EURUSD"), "pruning is off (D14)"
+
+
+def test_no_pruning_or_password_in_startup_text():
+    import inspect
+    src = inspect.getsource(bot_module)
+    assert "Pruning:" not in src and "password_fingerprint" not in src
+    import credentials
+    assert not hasattr(credentials, "password_fingerprint")
+
+
+def test_credentials_log_line_has_no_password_trace(bot, mt5, caplog):
+    import logging
+    mt5.initialize = lambda: True
+    mt5.login = lambda *a, **k: True
+    mt5.account_info = lambda: make_account(mode=0)
+    with caplog.at_level(logging.INFO):
+        bot._init_mt5()
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "fingerprint" not in text.lower() and "pw" not in text.split("Server:")[-1]
+
+
+@pytest.mark.parametrize("observe", [True, False])
+def test_version_registered_only_when_trading(bot, monkeypatch, tmp_path, observe):
+    import version
+    path = tmp_path / "versions.json"
+    monkeypatch.setattr(version, "VERSIONS_PATH", path)
+    monkeypatch.setattr(bot_module, "OBSERVE_ONLY", observe)
+    monkeypatch.setattr(bot_module, "STRATEGY_VERSION", "1")       # not the baseline
+    bot._register_version(make_account(balance=100.0, server="RoboForex-ECN"))
+    assert path.exists() is (not observe)
+    assert bot.version_info["start_balance"] == (None if observe else 100.0)
+
+
+def test_baseline_on_ecn_refused_before_registering(bot, monkeypatch, tmp_path):
+    import version
+    monkeypatch.setattr(version, "VERSIONS_PATH", tmp_path / "versions.json")
+    monkeypatch.setattr(bot_module, "OBSERVE_ONLY", False)
+    with pytest.raises(bot_module.BaselineOnEcnRefused):
+        bot._register_version(make_account(server="RoboForex-ECN"))
+    assert not (tmp_path / "versions.json").exists()
+
+
+def test_log_file_rotates_under_the_account_folder():
+    import logging.handlers
+    from pathlib import Path
+    files = [h for h in logging.getLogger().handlers if isinstance(h, logging.handlers.TimedRotatingFileHandler)]
+    assert files, "the bot must log to a file, not only the console"
+    assert Path(files[0].baseFilename).parent == Path(bot_module.LOG_DIR).resolve()
+    assert files[0].backupCount == 7
+
+
+class _Node:
+    def __init__(self, store, path):
+        self.store, self.path = store, path
+
+    def get(self, shallow=False):
+        return self.store.get(self.path)
+
+    def delete(self):
+        self.store.pop(self.path)
+
+
+def test_cleanup_says_deleted_only_for_nodes_that_existed():
+    store = {f"users/{bot_module.USER_ID}/mt5_config": {"x": 1},
+             f"{bot_module.firebase_base()}/alerts": {"a": 1}}
+    lines = bot_module.cleanup_obsolete_nodes(lambda p: _Node(store, p))
+    deleted = [l for l in lines if l.startswith("Deleted")]
+    assert deleted == ["Deleted users/<uid>/mt5_config",
+                       f"Deleted users/<uid>/accounts/{bot_module.MT5_LOGIN}/alerts"]
+    assert "Not present: users/<uid>/bot_config" in lines
+    assert store == {}
+
+
+def test_observe_only_publishes_stats_without_a_registered_version(bot, mt5, tmp_path, monkeypatch):
+    import ledger
+    import orders
+    import publisher as pub
+    written = {}
+
+    class Ref:
+        def __init__(self, node):
+            self.node = node
+
+        def set(self, value):
+            written[self.node] = value
+
+    monkeypatch.setattr(bot_module, "OBSERVE_ONLY", True)
+    bot.publisher = pub.Publisher(Ref, activity_path=tmp_path / "a.jsonl")
+    bot.ledger = ledger.Ledger(tmp_path / "trades.json")
+    mt5.orders_get = lambda **k: []
+    bot.orders = orders.OrderBook(mt5, path=tmp_path / "orders.json")
+    bot.version_info = {"start_balance": None, "first_start": None, "registered": False}
+    bot.fingerprint = "abc123"
+    bot.market_status_cache = {}
+    bot._status_local = {}
+    mt5.account_info = lambda: make_account(server="RoboForex-ECN", leverage=100, currency="USD")
+    mt5.positions_get = lambda **k: []
+    bot._publish_state(datetime(2026, 12, 14, 13, 10, tzinfo=timezone.utc))
+    v = written["stats"]["version"]
+    assert v["start_balance"] is None and v["max_drawdown_pct"] is None and v["trades_closed"] == 0
+    assert written["bot_status"]["observe_only"] is True and written["bot_status"]["trading_active"] is False

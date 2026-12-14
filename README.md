@@ -31,22 +31,21 @@ When a trade closes, the bot records the exit, the P&L and the **R multiple** (r
 
 All parameters are in the `Params` dataclass. **Bump `STRATEGY_VERSION` whenever you change a rule.** Pair statistics are scoped to a version, so trades taken under different rules are never pooled.
 
-## Pair pruning
+## Pairs
 
-The bot starts on every forex pair in the account (`SYMBOLS=ALL`). Once a pair has `PRUNE_MIN_TRADES` closed trades (default 30), it is **disabled** if:
+A fixed list of majors (D14, step 10): `EURUSD`, `USDJPY`, `GBPUSD`, `USDCAD`
+(`config.APPROVED_PAIRS`). No metals or crosses without the owner's approval;
+`SYMBOLS` may narrow the list but never widen it (the bot refuses to start).
+The final list comes after the levers report.
 
-- expectancy (mean R per trade) < `PRUNE_MIN_EXPECTANCY_R` (default 0.0), or
-- profit factor < `PRUNE_MIN_PROFIT_FACTOR` (default 1.0)
-
-A disabled pair is still evaluated and logged with `pair_status=DISABLED`, but never traded. That way the data keeps showing whether it would have recovered. Re-enabling is manual and starts a fresh performance window:
+Pruning is **off** (D14): the bot never disables a pair by itself. Per-pair
+stats are kept, and a pair can be switched off and on by hand:
 
 ```powershell
 python src/bot.py --pairs            # performance table
-python src/bot.py --enable EURJPY
-python src/bot.py --disable GBPNZD
+python src/bot.py --disable USDCAD
+python src/bot.py --enable USDCAD
 ```
-
-30 trades is a small sample. A pair can be disabled on noise as easily as on a real lack of edge. Raise the threshold if you would rather trade longer before judging.
 
 ## The data
 
@@ -140,7 +139,7 @@ Resolution order: environment variable → `.env` → `config.py` default.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SYMBOLS` | `ALL` | Every forex pair on the account, or a comma list |
+| `SYMBOLS` | the four approved majors | A comma list from `EURUSD,USDJPY,GBPUSD,USDCAD` only |
 | `LOT_SIZE` | 0.01 | Absolute lot ceiling per order. Risk-based sizing is clamped to it, so on a small account most trades are 0.01 lots and risk less than 1% |
 | `RISK_PER_TRADE_PCT` | 0.005 | Risk per trade before the ceiling (D16) |
 | `PAIR_COOLDOWN_MIN` | 15 | D32: no new entry on a pair this long after the bot's last entry there. One position or pending order per pair is fixed (D32), not a setting |
@@ -149,7 +148,6 @@ Resolution order: environment variable → `.env` → `config.py` default.
 | `DAILY_LOSS_LIMIT_PCT` / `MAX_DRAWDOWN_PCT` | 0.03 / 0.10 | Guardrails, see above |
 | `MAX_TRADES_PER_HOUR` / `LOSS_STREAK_LIMIT` / `LOSS_STREAK_PAUSE_MIN` | 6 / 4 / 60 | Guardrails |
 | `MAX_SPREAD_PIPS` / `MIN_TP_SPREAD_RATIO` | 1.5 / 4 | Spread guardrails |
-| `PRUNE_MIN_TRADES` / `PRUNE_MIN_EXPECTANCY_R` / `PRUNE_MIN_PROFIT_FACTOR` | 30 / 0.0 / 1.0 | Pair pruning |
 
 ## Firebase (for the mobile app)
 
@@ -177,7 +175,7 @@ Brave/
 │   ├── bot.py            # Runtime: MT5/Firebase, universe, M1 loop, reconcile, CLI
 │   ├── pipeline.py       # plain functions: DETECT → NEWS → RISK_CHECK → EXECUTE
 │   ├── strategy.py       # THE strategy — all trading rules and parameters
-│   ├── pair_stats.py     # Per-pair stats (R-based) and pruning
+│   ├── pair_stats.py     # Per-pair stats (R-based); manual --enable/--disable
 │   ├── trade_logger.py   # Every CSV
 │   ├── trade_executor.py # Validation, risk sizing, MT5 orders
 │   ├── guardrails.py     # Daily loss, drawdown halt, loss streak, trades/hour, spread

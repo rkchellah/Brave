@@ -29,9 +29,12 @@ new trades (fail closed) until the operator looks at it.
 
 Daily baseline (D29.2): the equity at 00:00 UTC. When the bot's first reading
 of the day comes later than DAY_START_GRACE after midnight (it was offline at
-00:00), the baseline is rebuilt from MT5 deal history: balance now minus every
-deal booked since 00:00 (profit + commission + swap + fee) = the balance at
-00:00. Agent choice: positions open across 00:00 had floating P/L that deal
+00:00), the baseline is rebuilt from MT5 deal history: balance now minus
+today's closed trading P/L (profit + commission + swap + fee of buy/sell
+deals). Deposits, withdrawals and other balance operations are not trading
+P/L and are not subtracted (owner, 2026-12-14: a $100 deposit today made the
+old rebuild 0.00). No deals today → the current balance. The result is saved
+with the date, so it is computed and logged once per UTC day. Agent choice: positions open across 00:00 had floating P/L that deal
 history cannot give, so the rebuilt baseline is that balance and the saved
 `source` says how many positions it leaves out. If the history can't be read,
 the first reading is used and `source` says so.
@@ -133,15 +136,20 @@ def _float(value) -> float | None:
 DAY_START_GRACE = timedelta(minutes=2)
 
 
+TRADE_DEAL_TYPES = (0, 1)   # MT5 DEAL_TYPE_BUY, DEAL_TYPE_SELL; 2+ are balance/credit/bonus operations
+
+
 def rebuild_day_start(balance_now: float, deals_since_midnight: Iterable,
                       positions_open_at_midnight: int) -> tuple[float, str]:
     """
-    The account balance at 00:00 UTC from today's deals (D29.2). Every deal,
-    including deposits and withdrawals, moved the balance by
-    profit + commission + swap + fee. Pure function.
+    The account balance at 00:00 UTC (D29.2): balance now minus today's closed
+    trading P/L (profit + commission + swap + fee of buy/sell deals). Balance
+    operations (deposits, withdrawals, credit) are not P/L. Pure function.
     """
     moved = 0.0
     for d in deals_since_midnight:
+        if getattr(d, "type", 0) not in TRADE_DEAL_TYPES:
+            continue
         moved += sum(float(getattr(d, k, 0.0) or 0.0) for k in ("profit", "commission", "swap", "fee"))
     balance = float(balance_now) - moved
     source = "deal_history"
@@ -230,7 +238,9 @@ class Guardrails:
 
         today = now.date().isoformat()
         daily = self.state.get("daily") or {}
-        if daily.get("date") != today or not daily.get("start_equity"):
+        saved = _float(daily.get("start_equity"))
+        # A saved baseline <= 0 is never valid (the 2026-12-14 deposit bug wrote 0.00): recompute it
+        if daily.get("date") != today or saved is None or saved <= 0:
             start, source = equity, "first reading of the day"
             midnight = datetime.combine(now.date(), datetime.min.time(), timezone.utc)
             if now - midnight > DAY_START_GRACE:
@@ -240,8 +250,12 @@ class Guardrails:
                         rebuilt = self.day_start(midnight, now)
                     except Exception as e:
                         log.error(f"guardrails: deal history unreadable ({e})")
-                if rebuilt is not None:
+                if rebuilt is not None and rebuilt[0] > 0:
                     start, source = rebuilt
+                elif rebuilt is not None:
+                    log.error(f"guardrails: rebuilt baseline {rebuilt[0]:.2f} is not positive — "
+                              "using the current equity")
+                    source = "first reading after start (rebuilt baseline was not positive)"
                 else:
                     source = "first reading after start (deal history unavailable)"
             self.state["daily"] = {"date": today, "start_equity": start, "set_at": now.isoformat(),

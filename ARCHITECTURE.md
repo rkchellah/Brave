@@ -31,7 +31,7 @@ Demo first, verified on Myfxbook. Live only once the data proves an edge.
 ## Data Flow
 
 ```
-   bot.py — universe discovery (SYMBOLS=ALL → every FULL-trade forex symbol)
+   bot.py — universe: the approved majors in SYMBOLS (EURUSD, USDJPY, GBPUSD, USDCAD)
         │   registers each symbol's base/profit currency with news_filter
         ▼
    each closed M1 bar (+2 s): guardrail status → bot_status/guardrails;
@@ -121,12 +121,11 @@ trade_log `outcome`: `EXECUTED`, `EXECUTION_FAILED`, `NEWS_BLOCKED`, `RISK_FAIL`
 
 ---
 
-## Pair Pruning (`src/pair_stats.py`)
+## Pair stats (`src/pair_stats.py`) — pruning off (D14)
 
-- State: `logs/pair_state.json`, `{symbol: {status, since, reason, disabled_at?}}`
+- State: `logs/accounts/<login>/pair_state.json`, `{symbol: {status, since, reason, disabled_at?}}`
 - Stats are recomputed from `trade_log.csv` closed rows with `strategy == "<NAME> <VERSION>"` and `timestamp >= since`
-- Disable when `trades >= PRUNE_MIN_TRADES` and (`expectancy_r < PRUNE_MIN_EXPECTANCY_R` or `profit_factor < PRUNE_MIN_PROFIT_FACTOR`). `profit_factor` is `None` until there is a loss
-- Re-enable only via CLI (`--enable`), which resets `since`
+- No automatic disabling. `--disable` / `--enable` by hand; `--enable` resets `since`
 - The bot reloads state from disk each cycle, so CLI edits reach a running bot
 
 ---
@@ -160,7 +159,7 @@ users/{USER_ID}/
   commands/           action: stop | start, timestamp          ← app writes
   health/             mt5_connected, terminal_autotrading_enabled, account_trade_allowed,
                       account_mode DEMO|CONTEST|REAL|UNKNOWN, halted, universe_size, active_pairs, status
-  strategy/           name, version, params{}, pruning{}, risk{} (incl. guardrail limits)
+  strategy/           name, version, fingerprint, params{}, exit_rules{}, risk{} (incl. guardrail limits)
   pair_performance/   pairs/{key}: symbol, status, verdict, trades, wins, win_rate,
                       expectancy_r, profit_factor, total_r, pnl, reason, since; updated_at
   news/               calendar{ok, events_today[], next_blackout, ...}, headlines{ok, by_currency{CCY}}
@@ -182,11 +181,10 @@ Environment variable → `.env` → `config.py` default. `validate_config()` rai
 FINNHUB_API_KEY (headlines for the app only)
 FIREBASE_DATABASE_URL, FIREBASE_CREDENTIALS, USER_ID
 MT5_LOGIN, MT5_SERVER (prompt defaults), MT5_PASSWORD (unattended only), MT5_SESSION_HOURS
-SYMBOLS (ALL | comma list), LOT_SIZE, MAX_OPEN_TOTAL, PAIR_COOLDOWN_MIN, OBSERVE_ONLY
+SYMBOLS (approved majors only), LOT_SIZE, MAX_OPEN_TOTAL, PAIR_COOLDOWN_MIN, OBSERVE_ONLY
 RISK_PER_TRADE_PCT
 DAILY_LOSS_LIMIT_PCT, MAX_DRAWDOWN_PCT, MAX_TRADES_PER_HOUR, LOSS_STREAK_LIMIT,
 LOSS_STREAK_PAUSE_MIN, MAX_SPREAD_PIPS, MIN_TP_SPREAD_RATIO
-PRUNE_MIN_TRADES, PRUNE_MIN_EXPECTANCY_R, PRUNE_MIN_PROFIT_FACTOR
 LOG_DIR
 ```
 

@@ -1,5 +1,6 @@
 """Guardrails (D16): daily loss, drawdown halt, loss streak, trades per hour, spread."""
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -92,8 +93,8 @@ def test_no_command_clears_a_drawdown_halt():
 
 
 # ── Daily baseline rebuilt from deal history (D29.2) ───────────────────
-def deal(profit=0.0, commission=0.0, swap=0.0, fee=0.0):
-    return SimpleNamespace(profit=profit, commission=commission, swap=swap, fee=fee)
+def deal(profit=0.0, commission=0.0, swap=0.0, fee=0.0, type=0):
+    return SimpleNamespace(profit=profit, commission=commission, swap=swap, fee=fee, type=type)
 
 
 def test_rebuild_day_start_subtracts_todays_deals():
@@ -103,10 +104,47 @@ def test_rebuild_day_start_subtracts_todays_deals():
     assert source == "deal_history"
 
 
-def test_rebuild_day_start_counts_deposits_and_flags_open_positions():
-    balance, source = g.rebuild_day_start(1500.0, [deal(profit=500.0)], 2)
-    assert balance == pytest.approx(1000.0)
+def test_rebuild_day_start_ignores_deposits_and_flags_open_positions():
+    # MT5 DEAL_TYPE_BALANCE = 2: a deposit is not trading P/L
+    balance, source = g.rebuild_day_start(1500.0, [deal(profit=500.0, type=2)], 2)
+    assert balance == pytest.approx(1500.0)
     assert "2 position(s) open at 00:00" in source
+
+
+def test_no_deals_today_baseline_is_the_balance():
+    assert g.rebuild_day_start(100.0, [], 0) == (100.0, "deal_history")
+
+
+def test_account_funded_today_is_not_zero(tmp_path, mt5, caplog):
+    """ECN, 2026-12-14: $100 deposited today, no trades → baseline $100 (was 0.00)."""
+    midnight = datetime(2026, 12, 14, tzinfo=timezone.utc)
+    import servertime
+    mt5.account_info = lambda: make_account(balance=100.0)
+    mt5.history_deals_get = lambda a, b: [SimpleNamespace(
+        time=servertime.to_server_epoch(midnight + timedelta(hours=7)), type=2, entry=0, position_id=0,
+        profit=100.0, commission=0.0, swap=0.0, fee=0.0)]
+    mt5.positions_get = lambda: []
+    guards = g.Guardrails(TAG, path=tmp_path / "gr.json", trade_rows=lambda: [], day_start=g.day_start_from_mt5)
+    with caplog.at_level(logging.INFO, logger=g.log.name):
+        for minute in range(3):           # three readings in the same day
+            guards.observe(acct(100), T0 + timedelta(minutes=minute))
+    assert guards.state["daily"]["start_equity"] == pytest.approx(100.0)
+    assert sum("starts at" in r.getMessage() for r in caplog.records) == 1, "computed and logged once a day"
+
+
+def test_saved_zero_baseline_is_recomputed(tmp_path):
+    path = tmp_path / "gr.json"
+    path.write_text('{"daily": {"date": "2026-12-14", "start_equity": 0.0, "source": "deal_history"}}')
+    guards = g.Guardrails(TAG, path=path, trade_rows=lambda: [], day_start=lambda m, n: (100.0, "deal_history"))
+    guards.observe(acct(100), T0)
+    assert guards.state["daily"]["start_equity"] == 100.0
+
+
+def test_non_positive_rebuild_falls_back_to_equity(tmp_path):
+    guards = g.Guardrails(TAG, path=tmp_path / "gr.json", trade_rows=lambda: [],
+                          day_start=lambda m, n: (0.0, "deal_history"))
+    guards.observe(acct(100), T0)
+    assert guards.state["daily"]["start_equity"] == 100.0
 
 
 def test_offline_at_midnight_uses_rebuilt_baseline(tmp_path):
