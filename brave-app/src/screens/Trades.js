@@ -41,7 +41,7 @@ export default function Trades({ d, now, onOpen }) {
         <Small label="Profit factor" value={v.profit_factor === null ? '–' : v.profit_factor.toFixed(2)}
                sub={`target ${v.profit_factor_target.toFixed(2)}`} />
         <Small label="Without best trade" value={v.profit_factor_without_best === null ? '–' : v.profit_factor_without_best.toFixed(2)}
-               sub="must stay ≥ 1.00" last />
+               sub={`must stay ≥ ${v.profit_factor_without_best_target.toFixed(2)}`} last />
       </View>
 
       <Chips items={chips} value={filter} onChange={setFilter} />

@@ -2,10 +2,16 @@
 
 ## Current state (2026-12-14) — read before the older notes below
 
-**Where things stand (2026-12-14, end of day).** Bot steps 6b–9 plus the
-owner's D38 corrections are built and tested with faked MT5 and Firebase
-(241 tests). **Nothing has run against MT5 or Firebase yet.** The app still
-runs on mock data (`DATA_SOURCE='mock'`). Branch `v4`, pushed.
+**Where things stand (2026-12-14, afternoon).** Bot steps 6b–9 plus the
+owner's D38/D39 decisions are built and tested (245 tests). **Real
+observe-only runs on the ECN demo 67322577 have happened** (from 09:08 SAST
+on the fixed code): the log said "UTC day 2026-12-14 starts at 100.00"
+once, universe = the 4 majors, no version registered, Health check PASSED;
+every contract node was in Firebase with the right fields (`trades`/`orders`
+absent because they are empty; nulls absent, see the contract's "Absent =
+null"). Found then and fixed: `markets_open` stayed 0 in observe-only.
+**The app now reads Firebase** (sign-in, no mock data; D39). Branch `v4`,
+pushed.
 
 The bot starts in **observe-only mode** (`OBSERVE_ONLY`, default true): it
 manages exits, pending orders, guardrails and publishing, calls no strategy
@@ -50,22 +56,24 @@ Pairs (step 10): EURUSD, USDJPY, GBPUSD, USDCAD only, pruning off (D14).
 
 Open items, in order:
 1. Owner: `.env` has `MT5_LOGIN=67322577` (the data path depends on it).
-2. Owner: deploy `firebase.database.rules.json` (per-account paths +
-   `activity/at` index), then `python src/bot.py --cleanup-firebase`.
-3. Second observe-only run on the ECN demo: the log should say "UTC day …
-   starts at 100.00" once; universe = the 4 majors; check every node in
-   Firebase against the contract, and that manual ECN trades are left alone
-   (exits only touch the bot's magic number). Optional: delete the
-   1.0-baseline entry in `logs/accounts/67322577/versions.json` from the
-   first run (harmless; it is never used on ECN).
+2. ✅ DONE: rules deployed and `--cleanup-firebase` run. Run
+   `--cleanup-firebase` once more to remove the v3 leftovers
+   `users/<uid>/sentiment` and `users/<uid>/trades` (added 2026-12-14).
+3. ✅ DONE: second observe-only run verified (above). Still to see with a
+   manual ECN trade: that it is left alone (exits only touch the bot's magic
+   number). Optional: delete the 1.0-baseline entry in
+   `logs/accounts/67322577/versions.json` from the first run (harmless).
 4. Check deal times: compare an MT5 deal time from a manual ECN trade with
    when it was placed. `servertime.py` assumes deals use the same clock as
    bars and ticks (not yet verified).
-5. Switch the app from mock to Firebase (not started, as asked), then an EAS
-   build (`npx eas-cli login` first; the owner runs it).
+5. ✅ App on Firebase (D39). Install the versionCode 5 preview build on the
+   phone and sign in with the Firebase user the bot writes under; try STOP
+   and START once while the bot runs.
 6. Strategy v1 (D33, step 12), then `OBSERVE_ONLY=false`.
-7. Open owner questions in decision.md: the profit-factor-without-best
-   threshold.
+7. ✅ PF without best ≥ 1.0 decided and in the verdict (D39).
+8. **Live-approval file: build before any live account** (D39). No live
+   trading until it exists.
+9. CSV: `python src/bot.py --export-csv` (trades, setups, events).
 
 
 **ECN account (2026-12-14, latest — D34–D37):** the ECN demo (1:100) is the

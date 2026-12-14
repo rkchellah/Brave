@@ -4,7 +4,6 @@ import { Card, Dot, Pill, Row, Screen, T, Tag } from '../ui';
 import { colors } from '../theme';
 import { ago, duration, hm, hmUk, money, pct, price } from '../format';
 import { halted, offline, sending, notConfirmed } from '../state';
-import { MOCK } from '../dataSource';
 
 const HALT_TEXT = {
   DAILY_LOSS: 'Daily loss limit reached',
@@ -42,7 +41,6 @@ export default function Home({ d, app, now, onStop, onStart, onSeeTrades }) {
       <View style={st.titleRow}>
         <T size={26} weight="medium" color={colors.onDark}>Brave</T>
         <View style={{ marginLeft: 10 }}><Tag>{b.account.mode}</Tag></View>
-        {MOCK && <View style={{ marginLeft: 6 }}><Tag dark>MOCK DATA</Tag></View>}
       </View>
       <View style={st.statusRow}>
         <Dot color={line.dot} />
@@ -149,6 +147,7 @@ export default function Home({ d, app, now, onStop, onStart, onSeeTrades }) {
       )}
 
       <Control d={d} app={app} now={now} onStop={onStop} onStart={onStart} />
+      {app.sendError && <T size={12} color={colors.red} style={st.caption}>{app.sendError}</T>}
     </Screen>
   );
 }

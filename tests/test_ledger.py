@@ -125,6 +125,16 @@ def test_verdict_at_one_hundred_trades():
     assert L.version_stats(even, "1", "f", 100.0, None, halted=True)["verdict"] == "halted"
 
 
+def test_one_outlier_cannot_pass_a_version():
+    # 99 trades: 40 wins of $1, 59 losses of $1; plus one $40 win.
+    # PF = 80 / 59 = 1.36 (>= 1.30), but without the best: 40 / 59 = 0.68 (< 1.0) → failed
+    trades = ([closed(1.0, i % 60) for i in range(40)] + [closed(-1.0, i % 60) for i in range(59)]
+              + [closed(40.0, 1)])
+    s = L.version_stats(trades, "1", "f", 100.0, None)
+    assert s["profit_factor"] >= 1.30 and s["profit_factor_without_best"] < 1.0
+    assert s["verdict"] == "failed" and s["profit_factor_without_best_target"] == 1.0
+
+
 def test_today_stats_uses_utc_day():
     trades = [closed(1.0, 1), closed(-0.5, 2), closed(2.0, 3, day="2026-12-13")]
     assert L.today_stats(trades, datetime(2026, 12, 14, 15, 0, tzinfo=UTC)) == \

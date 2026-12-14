@@ -24,8 +24,8 @@ function describe(e, target) {
     : '';
   switch (e.type) {
     case 'trade_opened':
-      return { title: `Opened ${e.symbol} ${side(e.direction)}`, right: `${e.lot.toFixed(2)} lot`, dot: colors.pill,
-        sub: `Trade ${e.trade_number} · asked ${e.asked_price}, filled ${e.fill_price} · spread ${e.spread_pips}` };
+      return { title: `Opened ${e.symbol} ${side(e.direction)}`, right: e.lot == null ? '' : `${e.lot.toFixed(2)} lot`, dot: colors.pill,
+        sub: `Trade ${e.trade_number} · asked ${e.asked_price ?? '–'}, filled ${e.fill_price ?? '–'} · spread ${e.spread_pips ?? '–'}` };
     case 'trade_closed':
       return { title: `Closed ${e.symbol} ${side(e.direction)}`, right: money(e.net, { sign: true }),
         rightColor: e.net >= 0 ? colors.green : colors.red, dot: e.net >= 0 ? colors.green : colors.red,
@@ -47,7 +47,7 @@ function describe(e, target) {
       return { title: e.reason ?? `${e.code} lifted`, dot: colors.amber, sub: 'New trades allowed again' };
     case 'control':
       return { title: `${e.action === 'stop' ? 'Stopped' : 'Started'} from ${e.source === 'app' ? 'app' : 'bot PC'}`,
-        dot: colors.pill, sub: `${e.action.toUpperCase()} pressed${e.source === 'app' ? ' by you' : ''} · ${e.outcome}` };
+        dot: colors.pill, sub: `${(e.action ?? '').toUpperCase()} pressed${e.source === 'app' ? ' by you' : ''} · ${e.outcome ?? ''}` };
     case 'system':
       return { title: { BOT_STARTED: 'Bot started', BOT_STOPPED: 'Bot shut down', AUTOTRADING_OFF: 'AutoTrading off',
         LIVE_ACCOUNT_REFUSED: 'Live account refused', OPEN_AT_MIDNIGHT: 'Position open at 00:00 UTC' }[e.code] ?? e.code,

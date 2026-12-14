@@ -1,23 +1,19 @@
 import React from 'react';
-import { StyleSheet, View } from 'react-native';
 import Constants from 'expo-constants';
-import { Card, CardTitle, Chips, Pill, Row, Screen, T } from '../ui';
+import { Card, CardTitle, Pill, Row, Screen, T } from '../ui';
 import { colors } from '../theme';
 import { ago, maskAccount, pct } from '../format';
 import { offline } from '../state';
-import { STATES } from '../mock';
-import { MOCK } from '../dataSource';
+import { ACCOUNT } from '../firebase';
 
 const CONTRACT_VERSION = '1';
 
-export default function Status({ d, app, now, stateKey, onState }) {
+export default function Status({ d, app, now, onSignOut }) {
   const b = d.bot_status;
   const h = d.health;
   const g = d.guardrails;
   const off = offline(d, now);
   const healthy = !off && h.status === 'HEALTHY';
-  const idx = Math.max(0, STATES.findIndex((s) => s.key === stateKey));
-  const next = STATES[(idx + 1) % STATES.length];
   const yes = (v) => (v ? { value: 'Yes', color: colors.green } : { value: 'No', color: colors.red });
   const mt5 = yes(h.mt5_connected_to_broker);
   const auto = h.terminal_autotrading_enabled ? { value: 'On', color: colors.green } : { value: 'Off', color: colors.red };
@@ -30,8 +26,8 @@ export default function Status({ d, app, now, stateKey, onState }) {
         <Row label="Heartbeat" value={ago(now - b.heartbeat_at)} valueColor={off ? colors.amber : undefined} />
         <Row label="MT5 connected" value={mt5.value} valueColor={mt5.color} />
         <Row label="AutoTrading" value={auto.value} valueColor={auto.color} />
-        <Row label="Firebase" value={MOCK ? 'Mock data (not connected)' : app.firebaseConnected ? 'Connected' : 'Not connected'}
-             valueColor={!MOCK && app.firebaseConnected ? colors.green : colors.amber} last />
+        <Row label="Firebase" value={app.firebaseConnected ? 'Connected' : 'Not connected'}
+             valueColor={app.firebaseConnected ? colors.green : colors.amber} last />
       </Card>
 
       <Card>
@@ -61,21 +57,12 @@ export default function Status({ d, app, now, stateKey, onState }) {
         <Row label="App" value={Constants.expoConfig?.version ?? '–'} last />
       </Card>
 
-      {MOCK && (
-      <Card style={st.mock}>
-        <CardTitle size={16}>Preview states (mock data)</CardTitle>
-        <T size={12} color={colors.muted} style={{ marginBottom: 12 }}>
-          Every number in this build is mock data. Pick a state to see how each screen shows it.
-        </T>
-        <Row label="Showing" value={`${idx + 1}/${STATES.length} · ${STATES[idx].label}`} />
-        <Pill label={`Next: ${next.label} ›`} kind="dark" onPress={() => onState(next.key)} style={{ marginTop: 6, marginBottom: 14 }} />
-        <Chips items={STATES} value={stateKey} onChange={onState} />
+      <Card>
+        <CardTitle size={16}>This phone</CardTitle>
+        <Row label="Signed in as" value={app.email ?? '–'} small />
+        <Row label="Showing account" value={maskAccount(ACCOUNT)} last />
       </Card>
-      )}
+      <Pill label="Sign out" kind="dark" onPress={onSignOut} style={{ marginBottom: 8 }} />
     </Screen>
   );
 }
-
-const st = StyleSheet.create({
-  mock: { borderWidth: 2, borderColor: colors.amber },
-});

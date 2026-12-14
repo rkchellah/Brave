@@ -37,6 +37,7 @@ CLI:
     python src/bot.py --enable EURJPY    put a disabled pair back in play
     python src/bot.py --disable EURJPY   take a pair out by hand
     python src/bot.py --logout           forget the saved broker session
+    python src/bot.py --export-csv       trades, setups, events → logs/accounts/<login>/export/*.csv
     python src/bot.py --cleanup-firebase delete obsolete nodes (incl. v3's mt5_config)
 """
 
@@ -99,6 +100,8 @@ BOT_VERSION = "Brave v4.0"
 # news_analysis held DeepSeek verdicts, removed in D24; `news` replaces it.
 OBSOLETE_FIREBASE_NODES = ("pending_signals", "brave_config", "bot_config", "mt5_config",
                            "news_analysis",
+                           # v3 leftovers still found 2026-12-14 after the first cleanup
+                           "sentiment", "trades",
                            # D35: v4 nodes that used to sit directly under users/<uid>;
                            # they now live under users/<uid>/accounts/<MT5_LOGIN>.
                            "bot_status", "commands", "health", "alerts", "news",
@@ -917,7 +920,9 @@ class BraveBot:
         account = mt5.account_info()
         positions = mt5.positions_get() or ()
         session = sessions.session_status(now)
-        markets_open = sum(v == "OPEN" for v in self.market_status_cache.values())
+        # Refreshed here too: in observe-only (and outside the UK windows) no entry cycle runs,
+        # and the cycle was the only caller, so markets_open stayed 0 (first ECN run, 2026-12-14)
+        markets_open = sum(v == "OPEN" for v in self._refresh_market_status().values())
         acct = None
         if account is not None:
             acct = pub.account_node(account, MT5_LOGIN, getattr(account, "server", MT5_SERVER),
@@ -1117,6 +1122,12 @@ def _cli(argv: list[str]) -> bool:
 
     if "--pairs" in argv:
         print(PairBook().summary_table())
+        return True
+
+    if "--export-csv" in argv:
+        import export_csv
+        for name, n in export_csv.export().items():
+            print(f"{export_csv.EXPORT_DIR / name}: {n} rows")
         return True
 
     for flag in ("--enable", "--disable"):

@@ -18,7 +18,7 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#272A2B"
       },
-      "versionCode": 4
+      "versionCode": 5
     },
     "web": {
       "favicon": "./assets/favicon.png",
@@ -42,7 +42,8 @@
     "extra": {
       "eas": {
         "projectId": "f1268253-f59a-441c-b823-fc77a1d5d263"
-      }
+      },
+      "braveAccount": "67322577"
     }
   }
 }

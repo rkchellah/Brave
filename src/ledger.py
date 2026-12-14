@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 LEDGER_PATH = Path(LOG_DIR) / "trades.json"
 TRADES_TARGET = 100            # D27
 PROFIT_FACTOR_TARGET = 1.30    # D27
+PF_WITHOUT_BEST_TARGET = 1.0   # D27, brave-plan.md: PF without the single best trade >= 1.0
 
 DEAL_ENTRY_IN = 0
 
@@ -143,7 +144,10 @@ def version_stats(trades: list[dict], version: str, fingerprint: str, start_bala
     elif n < TRADES_TARGET:
         verdict = "collecting"
     else:
-        verdict = "passed" if pf is not None and pf >= PROFIT_FACTOR_TARGET else "failed"
+        pf_wb = profit_factor(without_best) if without_best else None
+        # Both must hold (D27): one outlier cannot carry the result. None = no losses = passes that check.
+        passed = (pf is None or pf >= PROFIT_FACTOR_TARGET) and (pf_wb is None or pf_wb >= PF_WITHOUT_BEST_TARGET)
+        verdict = "passed" if passed and n else "failed"
     first = min((t["opened_at"] for t in trades if t.get("strategy_version") == version), default=None)
     return {
         "strategy_version": version, "fingerprint": fingerprint,
@@ -152,6 +156,7 @@ def version_stats(trades: list[dict], version: str, fingerprint: str, start_bala
         "wins": len(wins), "losses": len(losses), "net": round(sum(nets), 2),
         "profit_factor": pf, "profit_factor_target": PROFIT_FACTOR_TARGET,
         "profit_factor_without_best": profit_factor(without_best) if without_best else None,
+        "profit_factor_without_best_target": PF_WITHOUT_BEST_TARGET,
         "avg_win": round(sum(wins) / len(wins), 2) if wins else None,
         "avg_loss": round(sum(losses) / len(losses), 2) if losses else None,
         "max_drawdown_pct": max_drawdown_pct(start_balance, nets),

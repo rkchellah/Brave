@@ -1,16 +1,19 @@
 // Brave app v4: monitor + STOP/START, built from brave-design-files/*.png
-// against docs/firebase-contract.md. This build runs on MOCK DATA only
-// (src/mock.js); it does not connect to Firebase.
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BackHandler, Platform, StyleSheet, View } from 'react-native';
+// against docs/firebase-contract.md. Reads users/<uid>/accounts/<account>/
+// from Firebase (account from app.json → extra.braveAccount) and writes only
+// `commands`. No mock data in this build.
+import React, { useEffect, useState } from 'react';
+import { ActivityIndicator, BackHandler, Platform, StyleSheet, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   useFonts, SourceCodePro_400Regular, SourceCodePro_500Medium, SourceCodePro_600SemiBold,
 } from '@expo-google-fonts/source-code-pro';
 import { colors } from './src/theme';
-import { SHOT, Sheet, TabBar } from './src/ui';
-import { MOCK_NOW, STATES, buildMock } from './src/mock';
+import { Card, Pill, Sheet, T, TabBar } from './src/ui';
+import { ACCOUNT, accountPath, onUser, sendCommand, signOut, watchAccount, watchConnected, watchServerOffset } from './src/firebase';
+import { hasData, normalize } from './src/normalize';
+import SignIn from './src/screens/SignIn';
 import Home from './src/screens/Home';
 import Trades from './src/screens/Trades';
 import TradeDetail from './src/screens/TradeDetail';
@@ -18,44 +21,48 @@ import News from './src/screens/News';
 import Activity from './src/screens/Activity';
 import Status from './src/screens/Status';
 
-// Web only: ?state=offline&tab=home&trade=70000063&sheet=stop&shot=1
-const params = (() => {
-  if (Platform.OS !== 'web' || typeof window === 'undefined') return {};
-  return Object.fromEntries(new URLSearchParams(window.location.search));
-})();
-
 // Web: paint the page background so long pages are dark all the way down.
 if (Platform.OS === 'web' && typeof document !== 'undefined') {
   document.documentElement.style.backgroundColor = colors.bg;
   document.body.style.backgroundColor = colors.bg;
 }
 
-const BOT_ACK_MS = 2500; // mock bot answers a command after 2.5 s
-
 export default function App() {
   const [fontsLoaded] = useFonts({ SourceCodePro_400Regular, SourceCodePro_500Medium, SourceCodePro_600SemiBold });
-  const initialState = STATES.some((s) => s.key === params.state) ? params.state : 'running';
-  const [stateKey, setStateKey] = useState(initialState);
-  const [mock, setMock] = useState(() => buildMock(initialState));
-  const [tab, setTab] = useState(params.tab ?? 'home');
-  const [tradeId, setTradeId] = useState(params.trade ?? null);
-  const [sheet, setSheet] = useState(params.sheet ?? null);
-  const loadedAt = useRef(Date.now());
-  const [now, setNow] = useState(MOCK_NOW);
+  const [user, setUser] = useState(undefined);       // undefined = still restoring the saved session
+  const [raw, setRaw] = useState(undefined);         // undefined = first read not back yet
+  const [readError, setReadError] = useState(null);
+  const [connected, setConnected] = useState(false);
+  const [pendingCommand, setPendingCommand] = useState(null);
+  const [sendError, setSendError] = useState(null);
+  const [tab, setTab] = useState('home');
+  const [tradeId, setTradeId] = useState(null);
+  const [sheet, setSheet] = useState(null);
+  const [offset, setOffset] = useState(0);
+  const [now, setNow] = useState(Date.now());
 
-  // Mock clock: starts at MOCK_NOW and runs (frozen in screenshot mode).
+  useEffect(() => onUser((u) => setUser(u ?? null)), []);
+
   useEffect(() => {
-    if (SHOT) return undefined;
-    const id = setInterval(() => setNow(MOCK_NOW + (Date.now() - loadedAt.current)), 1000);
-    return () => clearInterval(id);
-  }, []);
+    setRaw(undefined);
+    setReadError(null);
+    setPendingCommand(null);
+    if (!user) return undefined;
+    const stopData = watchAccount(user.uid, (value, err) => {
+      if (err) { setReadError(err); return; }
+      setReadError(null);
+      setRaw(value);
+    });
+    const stopConn = watchConnected(setConnected);
+    const stopOffset = watchServerOffset(setOffset);
+    return () => { stopData(); stopConn(); stopOffset(); };
+  }, [user]);
 
-  const chooseState = useCallback((key) => {
-    setStateKey(key);
-    setMock(buildMock(key));
-    loadedAt.current = Date.now();
-    setNow(MOCK_NOW);
-  }, []);
+  useEffect(() => {
+    setNow(Date.now() + offset);
+    const id = setInterval(() => setNow(Date.now() + offset), 1000);
+    return () => clearInterval(id);
+  }, [offset]);
 
   // Android back: close the sheet, then the trade detail.
   useEffect(() => {
@@ -67,34 +74,49 @@ export default function App() {
     return () => sub.remove();
   }, [sheet, tradeId]);
 
-  // Writing a command (mock): the app shows "sending…" until the bot's
-  // last_command.issued_at equals the timestamp written (contract).
-  const send = (action) => {
+  const d = raw && hasData(raw) ? normalize(raw) : null;
+
+  // The bot confirmed: last_command.issued_at equals the timestamp written (contract).
+  const ackedAt = d?.bot_status.control.last_command?.issued_at;
+  useEffect(() => {
+    if (pendingCommand && ackedAt === pendingCommand.timestamp) setPendingCommand(null);
+  }, [ackedAt, pendingCommand]);
+
+  const send = async (action) => {
     setSheet(null);
-    const timestamp = new Date(now).toISOString().replace(/\.\d{3}Z$/, '+00:00');
-    setMock((m) => ({ ...m, app: { ...m.app, pendingCommand: { action, timestamp, sentAt: now } } }));
-    setTimeout(() => {
-      setMock((m) => {
-        if (m.app.pendingCommand?.timestamp !== timestamp) return m;
-        const d = JSON.parse(JSON.stringify(m.data));
-        const c = d.bot_status.control;
-        c.state = action === 'stop' ? 'stopped' : 'running';
-        c.stopped_by = action === 'stop' ? 'app' : null;
-        c.stopped_at = action === 'stop' ? timestamp : null;
-        c.last_command = { action, issued_at: timestamp, outcome: action === 'stop' ? 'halted' : 'started', handled_at: timestamp };
-        d.activity[`-mockcmd${Date.now()}`] = { type: 'control', at: timestamp, action, source: 'app', outcome: c.last_command.outcome };
-        return { data: d, app: { ...m.app, pendingCommand: null } };
-      });
-    }, BOT_ACK_MS);
+    setSendError(null);
+    try {
+      const timestamp = await sendCommand(user.uid, action);
+      setPendingCommand({ action, timestamp, sentAt: Date.now() });
+    } catch (e) {
+      setSendError(`Could not send ${action}: ${e?.code ?? e?.message ?? 'unknown error'}`);
+    }
   };
 
-  if (!fontsLoaded) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
-  const { app } = mock;
-  // Mock heartbeat follows the mock clock (12 s behind), except in the offline state.
-  const d = stateKey === 'offline'
-    ? mock.data
-    : { ...mock.data, bot_status: { ...mock.data.bot_status, heartbeat_at: now - 12000 } };
+  if (!fontsLoaded || user === undefined) return <Splash />;
+  if (!user) return <Shell><SignIn /></Shell>;
+  if (!ACCOUNT) return <Shell><Notice title="No account configured" body="app.json → expo.extra.braveAccount is empty." /></Shell>;
+  if (readError) {
+    return (
+      <Shell>
+        <Notice title="Cannot read the bot's data"
+                body={`${readError.code ?? readError.message}. Signed in as ${user.email}. The database rules allow only your own users/<uid>/ path.`}
+                onSignOut={signOut} />
+      </Shell>
+    );
+  }
+  if (raw === undefined) return <Splash />;
+  if (!d) {
+    return (
+      <Shell>
+        <Notice title="Waiting for the bot"
+                body={`Nothing published yet for account ${ACCOUNT} (${accountPath('<uid>')}). Start the bot on the PC; this screen updates by itself.`}
+                onSignOut={signOut} />
+      </Shell>
+    );
+  }
 
+  const app = { firebaseConnected: connected, pendingCommand, sendError, email: user.email };
   let screen;
   if (tab === 'trades' && tradeId) {
     screen = <TradeDetail d={d} id={tradeId} onBack={() => setTradeId(null)} />;
@@ -105,34 +127,63 @@ export default function App() {
   } else if (tab === 'activity') {
     screen = <Activity d={d} now={now} />;
   } else if (tab === 'status') {
-    screen = <Status d={d} app={app} now={now} stateKey={stateKey} onState={chooseState} />;
+    screen = <Status d={d} app={app} now={now} onSignOut={signOut} />;
   } else {
     screen = <Home d={d} app={app} now={now} onStop={() => setSheet('stop')} onStart={() => setSheet('start')}
                    onSeeTrades={() => setTab('trades')} />;
   }
 
   return (
+    <Shell>
+      <View style={{ flex: 1 }}>{screen}</View>
+      <TabBar tab={tab} onChange={(t) => { setTab(t); setTradeId(null); }} />
+      {sheet === 'stop' && (
+        <Sheet title="Stop the bot?" confirmLabel="Stop bot" onCancel={() => setSheet(null)} onConfirm={() => send('stop')}
+               body="Brave stops opening new trades. Open trades stay protected by their stop-loss and target. You can start it again from here or from the bot PC."
+               note="This is logged in Activity with the time." />
+      )}
+      {sheet === 'start' && (
+        <Sheet title="Start the bot?" confirmLabel="Start bot" onCancel={() => setSheet(null)} onConfirm={() => send('start')}
+               body="Brave starts looking for setups again and may place orders during UK session hours (08:00–12:00 and 13:00–17:00 UK). Guardrail halts are not cleared by this."
+               note="This is logged in Activity with the time." />
+      )}
+    </Shell>
+  );
+}
+
+function Shell({ children }) {
+  return (
     <SafeAreaProvider>
-      <SafeAreaView style={[st.root, SHOT && st.shotRoot]} edges={['top', 'bottom']}>
+      <SafeAreaView style={st.root} edges={['top', 'bottom']}>
         <StatusBar style="light" />
-        <View style={SHOT ? null : { flex: 1 }}>{screen}</View>
-        <TabBar tab={tab} onChange={(t) => { setTab(t); setTradeId(null); }} />
-        {sheet === 'stop' && (
-          <Sheet title="Stop the bot?" confirmLabel="Stop bot" onCancel={() => setSheet(null)} onConfirm={() => send('stop')}
-                 body="Brave stops opening new trades. Open trades stay protected by their stop-loss and target. You can start it again from here or from the bot PC."
-                 note="This is logged in Activity with the time." />
-        )}
-        {sheet === 'start' && (
-          <Sheet title="Start the bot?" confirmLabel="Start bot" onCancel={() => setSheet(null)} onConfirm={() => send('start')}
-                 body="Brave starts looking for setups again and may place orders during UK session hours (08:00–12:00 and 13:00–17:00 UK). Guardrail halts are not cleared by this."
-                 note="This is logged in Activity with the time." />
-        )}
+        {children}
       </SafeAreaView>
     </SafeAreaProvider>
   );
 }
 
+function Splash() {
+  return (
+    <View style={[st.root, st.center]}>
+      <ActivityIndicator color={colors.onDark} />
+    </View>
+  );
+}
+
+function Notice({ title, body, onSignOut }) {
+  return (
+    <View style={[st.root, { padding: 24, justifyContent: 'center' }]}>
+      <T size={26} weight="medium" color={colors.onDark} style={{ marginBottom: 20 }}>Brave</T>
+      <Card>
+        <T size={17} weight="medium">{title}</T>
+        <T size={13} style={{ marginTop: 10, lineHeight: 20 }}>{body}</T>
+      </Card>
+      {onSignOut && <Pill label="Sign out" kind="dark" onPress={onSignOut} />}
+    </View>
+  );
+}
+
 const st = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
-  shotRoot: { flex: 0, minHeight: '100%' },
+  center: { alignItems: 'center', justifyContent: 'center' },
 });

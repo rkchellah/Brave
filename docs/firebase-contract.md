@@ -30,6 +30,7 @@ exactly one node per account: `accounts/{account}/commands`.
 | Prices | Numbers as MT5 reports them. `digits` on each trade tells the app how many decimals to show |
 | Pips | Numbers. A pip is 10 points on 5- and 3-digit quotes, 1 point otherwise (D29) |
 | Missing data | `null`, never `0`, when a value is unknown (`swap: null` ≠ `swap: 0`) |
+| Absent = null | Firebase stores no nulls and no empty objects or lists: a null field is **absent**, and so is an empty node (`trades`, `orders` before the first one, `events_today: []`). Readers treat absent as null / `{}` / `[]`. The app does this in `brave-app/src/normalize.js` |
 | Keys | `{trade_id}` = the MT5 position ticket as a string. `{order_id}` = the MT5 order ticket as a string. `{CCY}` = 3-letter currency code |
 | Who computes | **The bot computes every number.** The app formats and groups; it never derives P&L, profit factor or guardrail state itself |
 
@@ -119,7 +120,8 @@ commission (opening and closing deal) + swap (D25).
 | `net` | number | Sum of net P&L | 8 |
 | `profit_factor` | number \| null | Gross wins ÷ gross losses, after costs; null while there are no losses | 8 |
 | `profit_factor_target` | number | 1.30 | 8 |
-| `profit_factor_without_best` | number \| null | D27 check | 8 |
+| `profit_factor_without_best` | number \| null | PF with the single best trade removed | 8 |
+| `profit_factor_without_best_target` | number | 1.0. The verdict at 100 trades is `passed` only if `profit_factor ≥ profit_factor_target` **and** `profit_factor_without_best ≥` this (D27) | 8 |
 | `avg_win` / `avg_loss` | number \| null | Mean net of wins / of losses (avg_loss is negative) | 8 |
 | `max_drawdown_pct` | fraction \| null | Worst peak-to-trough of closed-trade equity for this version; `null` without a `start_balance` | 8 |
 | `expectancy_r` | number \| null | R kept alongside money (D17) | ✅ (per pair today) |

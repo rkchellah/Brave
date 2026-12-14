@@ -12,6 +12,7 @@
     "@expo-google-fonts/source-code-pro": "^0.4.2",
     "@expo/metro-runtime": "~5.0.5",
     "@expo/vector-icons": "^14.1.0",
+    "@react-native-async-storage/async-storage": "2.1.2",
     "expo": "~53.0.0",
     "expo-constants": "~17.1.8",
     "expo-font": "~13.3.2",

@@ -526,3 +526,38 @@ Made within D30–D36 and the Firebase contract; each can be overruled.
     `alerts`, `market_status`, `pair_performance`.
   - Agent: market "open" check compared the server-time tick with the PC
     clock; it now uses server time.
+
+### D39 — Owner decisions of 2026-12-14 (afternoon) (Owner, built by Agent)
+
+- **Profit factor without the best trade ≥ 1.0** is part of the verdict
+  (`ledger.PF_WITHOUT_BEST_TARGET`): a version passes only if PF ≥ 1.3
+  **and** PF without its single best trade ≥ 1.0, so one outlier can't pass a
+  version. Published as `stats.version.profit_factor_without_best_target`.
+  Closes the open question.
+- **Records as CSV.** Trades, setups and events must be exportable:
+  `python src/bot.py --export-csv` writes `logs/accounts/<login>/export/`
+  `trades.csv` (ledger), `setups.csv` (every detected setup, taken or
+  blocked, from `trade_log.csv`) and `events.csv` (activity feed). The bot's
+  state files stay JSON: `guardrails.json`, `versions.json`, `control.json`,
+  `pair_state.json`, `midnight_check.json`, `account_check.json`,
+  `orders.json`, `exits.json`, `costs/`. The ledger stays `trades.json` and
+  the feed `activity.jsonl` (the bot updates them in place); the CSVs are
+  rebuilt from them on demand.
+- **Risk values keep their defaults** in `config.py` (risk per trade and the
+  guardrail limits). They are the approved values, and the fingerprint
+  covers them, so a change can't slip into a running version. This differs
+  from brave-architecture.md's "no defaults" on purpose.
+- **Live-approval file**: an open item, to be built before any live account.
+  No live trading until it exists.
+- Agent: `bot_status.markets_open` was 0 in observe-only: the market check
+  ran only inside the entry cycle, which observe-only skips. It now runs when
+  publishing too.
+- Agent: v3 leftovers `users/<uid>/sentiment` and `users/<uid>/trades` added
+  to `--cleanup-firebase`.
+- **App on Firebase.** Email/password sign-in (the Firebase user the bot
+  writes under, kept signed in via AsyncStorage). It reads
+  `users/<uid>/accounts/<account>`, with the account taken from
+  `app.json → expo.extra.braveAccount`. Mock data, the MOCK DATA tag and the
+  Preview states card are removed. STOP/START write `commands` per the
+  contract. Absent fields are read as null (`src/normalize.js`). "Now" uses
+  the server clock offset (`.info/serverTimeOffset`).

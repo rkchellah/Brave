@@ -276,6 +276,7 @@ def test_publish_state_writes_all_nodes(bot, mt5, tmp_path, monkeypatch):
     bot.version_info = {"start_balance": 100.0, "first_start": "2026-12-14T08:00:00+00:00"}
     bot.fingerprint = "abc123"
     bot.market_status_cache = {"EURUSD": "OPEN"}
+    bot._refresh_market_status = lambda force=False: {"EURUSD": "OPEN"}   # refreshed when publishing
     bot._status_local = {"last_cycle_at": "2026-12-14T13:09:58+00:00"}
     mt5.account_info = lambda: make_account(server="RoboForex-ECN", leverage=100, currency="USD")
     mt5.positions_get = lambda **k: []
@@ -457,6 +458,7 @@ def test_observe_only_publishes_stats_without_a_registered_version(bot, mt5, tmp
     bot.version_info = {"start_balance": None, "first_start": None, "registered": False}
     bot.fingerprint = "abc123"
     bot.market_status_cache = {}
+    bot._refresh_market_status = lambda force=False: {}
     bot._status_local = {}
     mt5.account_info = lambda: make_account(server="RoboForex-ECN", leverage=100, currency="USD")
     mt5.positions_get = lambda **k: []
@@ -464,3 +466,15 @@ def test_observe_only_publishes_stats_without_a_registered_version(bot, mt5, tmp
     v = written["stats"]["version"]
     assert v["start_balance"] is None and v["max_drawdown_pct"] is None and v["trades_closed"] == 0
     assert written["bot_status"]["observe_only"] is True and written["bot_status"]["trading_active"] is False
+
+
+def test_markets_open_is_refreshed_without_an_entry_cycle(bot, mt5, monkeypatch):
+    """First ECN run: observe-only never ran the cycle, so markets_open stayed 0."""
+    import servertime
+    bot.universe = ["EURUSD", "USDJPY"]
+    bot.market_status_cache, bot.last_market_check = {}, None
+    mt5.SYMBOL_TRADE_MODE_FULL = 4
+    mt5.symbol_info = lambda s: SimpleNamespace(trade_mode=4)
+    fresh = servertime.to_server_epoch(datetime.now(timezone.utc)) - 5
+    mt5.symbol_info_tick = lambda s: SimpleNamespace(time=fresh if s == "EURUSD" else fresh - 3600)
+    assert bot._refresh_market_status() == {"EURUSD": "OPEN", "USDJPY": "CLOSED"}
