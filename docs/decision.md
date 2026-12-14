@@ -286,3 +286,123 @@ Made within D16, D22 and D24; each can be overruled.
 - **trade_log.csv:** the column `news_verdict` became `news_blackout`. On the
   first write, an existing log is archived (`trade_log_archive_<time>.csv`)
   and a new one started; open trades in the old file are not reconciled.
+
+## 2026-12-14 (later)
+
+### D28 — answered (Owner)
+- **Risk per trade: 0.5%** (as D16). Already the default since step 5.
+- **LangGraph: replace** with plain functions, detect → risk check → execute.
+  The news blackout stays a check between detect and risk check, as now.
+  **Status:** not built (step 6b).
+
+### D23 — exit values (Owner: the suggested defaults)
+| Rule | Value |
+|---|---|
+| Stop-loss | 1.5 × M1 ATR from entry |
+| Take-profit | 1.5 × the stop distance, and at least 4 × the spread (D16) |
+| Time stop | close a trade open for 20 minutes |
+| News exit | close open trades 10 minutes before a high-impact event on either currency |
+| Weekend | no new entries after Friday 19:00 UTC; everything closed by Friday 20:30 UTC |
+
+These values go into the strategy fingerprint (D18). The ATR period and how
+an ATR stop combines with the entry rules are part of the owner's strategy
+(D19, step 12). **Status:** not built (step 7).
+
+### D29 — changes (Owner)
+1. **Loss streak:** a trade below $0 after costs (D25) counts as a loss; only
+   ≥ $0 resets the streak. The code already counts `pnl < 0` as a loss and
+   `pnl ≥ 0` as a reset; "after costs" needs the opening-deal commission,
+   which `pnl` lacks until step 8.
+2. **Daily baseline:** if the bot was offline at 00:00 UTC, rebuild that day's
+   starting equity from MT5 deal history rather than using the equity at
+   startup. **Status:** not built.
+3. **Drawdown halt:** remove `--clear-drawdown-halt`. A drawdown halt ends the
+   version; only a new `STRATEGY_VERSION` clears it. **Status:** not built.
+
+### D10 — withdrawn (Owner)
+The agent may now edit `brave-app/`. The new app is built from
+`brave-design-files/` against `docs/firebase-contract.md`, mock data first.
+Screens removed: Signals, Insights, Alerts, the broker login card,
+AUTO/MANUAL, the Frost toggle.
+
+## 2026-12-14 (strategy v1)
+
+Source: the owner's Brain files `brave-strategy-v1.md`, `brave-plan.md` and
+`brave-architecture.md` (Drive, Brain 🧠/projects, all dated 14 Dec 2026).
+They replace earlier strategy and exit decisions.
+
+### D30 — Exit rules replaced (Owner) — supersedes D23 and its values
+**Decision:** no ATR stop, no 20-minute time stop, no Friday rule.
+- **Stop-loss:** beyond the zone's far edge + max(1 pip, current spread);
+  never inside an unfilled imbalance (if it would be, move it beyond the
+  imbalance).
+- **Take-profit:** the nearer of the last structural swing (buys: high,
+  sells: low) on the zone timeframe or the next unfilled opposing
+  zone/imbalance. Skip the trade if the target is < 1.5 × the stop distance
+  or < 4 × the spread.
+- **Session close:** every open trade is closed at 17:00 UK.
+- **News exit stays:** close open trades 10 minutes before a high-impact event.
+`exit_reason` values: stop-loss, take-profit, 17:00 UK close, news exit
+(plus manual/unknown from reconciliation). **Status:** not built.
+
+### D31 — Session hours in Europe/London time (Owner)
+**Decision:** new entries only 08:00–12:00 and 13:00–17:00 UK
+(`Europe/London`, so BST/GMT is handled). No entries 17:00–08:00 UK.
+The guardrails' daily-loss day stays 00:00 UTC (brave-plan.md).
+**Status:** not built.
+
+### D32 — Guardrail spec approved as in brave-plan.md (Owner) — refines D16
+Size = 0.5% × balance / (stop pips × broker pip value), rounded down to 0.01,
+below 0.01 = skip ("min lot exceeds risk"); spread ≤ 1.5 pips at signal and
+before sending, target ≥ 4 × spread; one position per pair; 15-minute cooldown
+per pair after an entry; max 6 entries in any rolling 60 min; 4 trades in a
+row below $0 after costs → 60-min pause (≥ $0 resets); daily loss 3% below the
+00:00 UTC equity (rebuilt from MT5 history if offline); drawdown 10% from peak
+halts the version; START cannot clear daily-loss or drawdown halts; every skip
+logged with rule and numbers. **Status:** mostly built in step 5; the per-pair
+cooldown, one-per-pair and the min-lot skip still need checking against the code.
+
+### D33 — Strategy v1 = brave-strategy-v1.md (Owner) — supersedes D3, D4, D19 in part
+**Decision:** JeaFx structure + supply/demand zones: H4/H1 trend (S1–S9),
+zones on M15 or M5 (Z1–Z10), limit entry at the zone's near edge, exits as in
+D30. Logged-only (never traded in v1), from its section 8: reversal setups
+after S6 or Z10, Asia range sweep, equal highs/lows near a zone, counter-trend
+trades toward a higher-timeframe imbalance.
+**Before strategy code:** a read-only zone scan (`scripts/zone_scan.py`, no
+orders, no Firebase) decides the zone timeframe; measured costs decide the
+account type and pairs; the owner calibrates 30–50 drawn zones.
+**Status:** zone scan built and run 2026-12-14 (scripts/zone_scan.py); waiting for the owner's review of the report and charts.
+
+### D34 — The ECN demo is the test account (Owner) — decides the account question in D33
+**Decision:** the RoboForex **ECN demo** (leverage 1:100) is the test account.
+If v1 passes, live is also ECN. The Pro demo is retired: nothing new runs on it.
+`bot.py`, `scripts/zone_scan.py` and the tests point at the ECN account.
+**Status:** code changes 2026-12-14; waiting for the ECN login/server to verify
+symbol names, volume_min, volume_step, tick value and hedging/netting.
+
+### D35 — One account, one data space (Owner)
+**Decision:** Firebase data lives under `users/{uid}/accounts/{account}/...`
+and the bot's files under a separate log folder per account, so a second
+account later can never mix data with this one.
+**Status:** built 2026-12-14 (D36); not yet run against the ECN account.
+
+### D36 — How D35 is built (Agent)
+- The account number is configured up front (`MT5_LOGIN`, required). Log
+  files go to `logs/accounts/<MT5_LOGIN>/`; Firebase to
+  `users/<uid>/accounts/<MT5_LOGIN>/`.
+- After login the bot checks that MT5 reports that same account number and
+  refuses to run otherwise (fail closed), so files and Firebase nodes can
+  never be written under another account's number.
+- Commands (STOP/START) are per account too; the rules file allows writes only
+  to `users/{uid}/accounts/{account}/commands` (**not deployed**).
+- Files already in `logs/` (Pro era) stay where they are; nothing is moved.
+
+### D37 — Costs come from measurement (Owner)
+**Decision:** the scan uses measured ECN costs, not the 0.56-pip assumption:
+spread logged every minute in UK session hours for 5 trading days
+(read-only `scripts/spread_log.py`), commission read from the deal history of
+3 manual 0.01-lot trades placed by the owner (`scripts/costs_report.py`).
+**Agent detail:** the stop buffer max(1 pip, spread) uses the measured median
+spread; the "target ≥ 4 × spread" rule uses spread + round-trip commission in
+pips (as the owner's 0.56 figure did). **Status:** scripts built; measuring
+not started.

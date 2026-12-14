@@ -2,3 +2,5 @@
 #   & ".\.venv\Scripts\python.exe" -m pip install -r requirements-dev.txt
 -r requirements.txt
 pytest>=8.0
+matplotlib>=3.9            # scripts/zone_scan.py calibration charts
+tzdata>=2024.1             # Europe/London on Windows (zoneinfo has no system database there)
