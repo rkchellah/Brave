@@ -47,7 +47,7 @@ import os
 import sys
 import time as time_module
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import MetaTrader5 as mt5
 import firebase_admin
@@ -82,13 +82,14 @@ from pipeline import STRATEGY_TAG, run_pipeline  # noqa: E402
 import activity  # noqa: E402
 import exits  # noqa: E402
 import orders as orders_module  # noqa: E402
+import publisher as pub  # noqa: E402
 import version as version_module  # noqa: E402
-from ledger import Ledger, close_from_deals  # noqa: E402
+from ledger import Ledger, close_from_deals, today_stats, version_stats  # noqa: E402
 import sessions  # noqa: E402
 from trade_executor import MAGIC_NUMBER, close_position  # noqa: E402
 from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
-from pair_stats import PairBook, _fb_key  # noqa: E402
+from pair_stats import PairBook  # noqa: E402
 from safety import LiveAccountError, account_mode, require_demo  # noqa: E402
 from strategy import STRATEGY_VERSION, Strategy  # noqa: E402
 from trade_logger import list_open_fills, log_event, update_row, update_trade_outcome  # noqa: E402
@@ -137,10 +138,17 @@ def _last_closed_close(symbol: str, timeframe: str) -> float | None:
     return None if rates is None or len(rates) == 0 else float(rates[0]["close"])
 
 
+def _account_type(server: str) -> str:
+    """'ECN' or 'PRO' from the broker server name (RoboForex-ECN, RoboForex-Pro), else the name."""
+    up = (server or "").upper()
+    return "ECN" if "ECN" in up else "PRO" if "PRO" in up else (server or "UNKNOWN")
+
+
 class BraveBot:
     BAR_SECONDS            = 60     # M1 — the execution timeframe
     BAR_CLOSE_DELAY        = 2      # seconds after the bar closes before evaluating
-    HEALTH_CHECK_INTERVAL  = 600
+    HEALTH_CHECK_INTERVAL  = 60     # contract: health every 60 s
+    HEARTBEAT_INTERVAL     = 10     # contract: bot_status every 10 s
     UNIVERSE_REFRESH       = 3600
     MARKET_CACHE_SECONDS   = 60
     MT5_RETRY_ATTEMPTS     = 3
@@ -152,6 +160,11 @@ class BraveBot:
         # firebase_enabled MUST be set first — the Firebase listener thread
         # can fire before __init__ completes and call _update_status.
         self.firebase_enabled     = False
+        self.publisher            = None
+        self._status_local: dict  = {}       # what bot_status is built from (step 9)
+        self._force_status        = True     # publish bot_status at the next tick
+        self._last_heartbeat      = 0.0
+        self.last_cycle_at        = None
         # Halt state lives in logs/control.json, not in Firebase: the bot's own
         # shutdown write must never be mistaken for the operator's intent.
         self.halted               = control.is_halted()
@@ -322,38 +335,13 @@ class BraveBot:
                 firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DATABASE_URL})
 
             base = firebase_base()
-            self.status_ref        = db.reference(f"{base}/bot_status")
-            self.command_ref       = db.reference(f"{base}/commands")
-            self.health_ref        = db.reference(f"{base}/health")
-            self.alerts_ref        = db.reference(f"{base}/alerts")
-            self.news_ref          = db.reference(f"{base}/news")
-            self.market_status_ref = db.reference(f"{base}/market_status")
-            self.pair_perf_ref     = db.reference(f"{base}/pair_performance")
-            self.strategy_ref      = db.reference(f"{base}/strategy")
-
-            self.status_ref.get()   # connection test — fails fast on a bad URL/key
+            self.command_ref = db.reference(f"{base}/commands")
+            self.publisher   = pub.Publisher(lambda node: db.reference(f"{base}/{node}"))
+            db.reference(f"{base}/bot_status").get()   # connection test — fails fast on a bad URL/key
 
             # The listener replays the current `commands` value on attach;
             # control.handle_app_command ignores commands older than the last one handled.
             self.command_ref.listen(self._handle_command)
-
-            self.strategy_ref.set({
-                **Strategy.describe(),
-                "pruning": {
-                    "min_trades":        PRUNE_MIN_TRADES,
-                    "min_expectancy_r":  PRUNE_MIN_EXPECTANCY_R,
-                    "min_profit_factor": PRUNE_MIN_PROFIT_FACTOR,
-                },
-                "risk": {
-                    "max_trades_per_symbol": MAX_TRADES,
-                    "max_open_total":        MAX_OPEN_TOTAL,
-                    "risk_per_trade_pct":    RISK_PER_TRADE_PCT,
-                    **limits_dict(self.guardrails.limits),
-                },
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            })
-            self._update_status({"bot_version": BOT_VERSION,
-                                 "active_strategy": f"{Strategy.NAME} {Strategy.VERSION}"})
 
             log.info("Firebase connected — command listener active")
             return True
@@ -366,25 +354,24 @@ class BraveBot:
     def _handle_command(self, event) -> None:
         """STOP / START from the app (D22). START clears only the manual stop."""
         try:
+            command = event.data if isinstance(event.data, dict) else {}
             outcome = control.handle_app_command(event.data)
             if outcome == "halted":
                 log.warning("STOP from app — no new trades. Open trades keep their stop and target.")
-                self._apply_control_state(force=True)
-                self._push_alert({"alert_type": "EMERGENCY_STOP", "symbol": "SYSTEM",
-                                  "error": "STOP from app — no new trades until START."})
             elif outcome == "started":
-                self._apply_control_state(force=True)
                 still = self._guard_code if self._guard_code in HALT_CODES else None
-                msg = ("START from app — trading resumes at the next bar." if not still else
-                       f"START from app accepted, but the {still} guardrail still blocks new trades.")
-                log.warning(msg)
-                self._push_alert({"alert_type": "APP_START", "symbol": "SYSTEM", "error": msg})
+                log.warning("START from app — trading resumes at the next bar." if not still else
+                            f"START from app accepted, but the {still} guardrail still blocks new trades.")
             elif outcome == "ignored_stale":
                 log.info("App command predates the last command handled — ignored")
+            if outcome in ("halted", "started", "already_halted", "already_running"):
+                activity.emit("control", action=command.get("action"), source="app", outcome=outcome,
+                              issued_at=command.get("timestamp"))
+            self._apply_control_state(force=True, from_app=True)
         except Exception as e:
             log.error(f"Error handling command: {e}")
 
-    def _apply_control_state(self, force: bool = False) -> None:
+    def _apply_control_state(self, force: bool = False, from_app: bool = False) -> None:
         """Re-read control.json (CLI --halt/--resume reach a running bot) and publish it."""
         now_ts = time_module.time()
         if not force and now_ts - self._control_checked_at < self.CONTROL_RELOAD:
@@ -396,7 +383,11 @@ class BraveBot:
             if halted != self.halted:
                 log.warning(f"STOPPED — {state.get('reason', '')}" if halted
                             else "Stop cleared — trading resumes at the next bar")
+                if not from_app:     # --halt / --resume on the PC
+                    activity.emit("control", action="stop" if halted else "start", source="terminal",
+                                  outcome="halted" if halted else "started")
             self.halted = halted
+            self._force_status = True
             self._update_status({
                 "is_running":  not halted,
                 "halted":      halted,
@@ -499,16 +490,6 @@ class BraveBot:
         self.market_status_cache = status
         self.last_market_check   = now
 
-        if self.firebase_enabled:
-            try:
-                self.market_status_ref.set({
-                    "timestamp":    now.isoformat(),
-                    "status":       {_fb_key(k): v for k, v in status.items()},
-                    "open_count":   sum(v == "OPEN" for v in status.values()),
-                    "total":        len(status),
-                })
-            except Exception as e:
-                log.debug(f"Failed to update market status: {e}")
         return status
 
     def _open_markets(self) -> list[str]:
@@ -545,7 +526,7 @@ class BraveBot:
 
             if self.firebase_enabled:
                 try:
-                    self.status_ref.get()
+                    db.reference(f"{firebase_base()}/health").get()
                     health["firebase_connected"] = True
                 except Exception as e:
                     log.warning(f"Health check: Firebase unreachable — {e}")
@@ -581,7 +562,7 @@ class BraveBot:
 
         if self.firebase_enabled:
             try:
-                self.health_ref.set(health)
+                self.publisher.set("health", pub.health_node(health, datetime.now(timezone.utc)))
             except Exception as e:
                 log.debug(f"Failed to push health: {e}")
 
@@ -613,7 +594,7 @@ class BraveBot:
             "max_trades":     MAX_TRADES,
             "max_open_total": MAX_OPEN_TOTAL,
         }
-        firebase_refs = {"alerts_ref": self.alerts_ref} if self.firebase_enabled else {}
+        firebase_refs = {}
 
         self.pairs.reload()
         started = time_module.time()
@@ -675,7 +656,7 @@ class BraveBot:
                 log.warning(f"GUARDRAIL {code}: {reason}")
                 log_event("guardrail", code, "bot", "triggered", reason)
                 self._push_alert({"alert_type": "GUARDRAIL", "symbol": "SYSTEM",
-                                  "code": code, "error": reason})
+                                  "code": code, "error": reason, "until": status.get("blocked_until")})
             if self._guard_code:
                 log.info(f"Guardrail {self._guard_code} cleared")
                 log_event("guardrail", self._guard_code, "bot", "cleared")
@@ -683,7 +664,8 @@ class BraveBot:
                     self._push_alert({"alert_type": "GUARDRAIL_CLEARED", "symbol": "SYSTEM",
                                       "code": self._guard_code})
             self._guard_code = code
-        self._update_status({"guardrails": status, "paused_reason": code})
+            self._force_status = True
+        self._update_status({"paused_reason": code})
 
     def _manage_orders(self) -> None:
         try:
@@ -809,19 +791,8 @@ class BraveBot:
         return closed
 
     def _publish_pair_performance(self) -> None:
-        if not self.firebase_enabled:
-            return
-        try:
-            self.pair_perf_ref.set({
-                "pairs":      self.pairs.snapshot(),
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            })
-        except Exception as e:
-            log.debug(f"Failed to publish pair performance: {e}")
-
-    # ═══════════════════════════════════════════════════════════════
-    # UTILITIES
-    # ═══════════════════════════════════════════════════════════════
+        """pair_performance is not in the contract (removed nodes); per-pair results come from trades."""
+        return
 
     def _publish_news(self, force: bool = False) -> None:
         """Today's high-impact events and headlines by currency, for the app (D24)."""
@@ -835,53 +806,93 @@ class BraveBot:
             currencies = sorted({c for s in self.universe
                                  for c in news_filter.SYMBOL_CURRENCIES.get(s.upper(), [])})
             headlines, feed_ok = news_fetcher.headlines_by_currency(currencies)
-            self.news_ref.set({
-                "calendar": {
-                    "ok":            self.news_filter.calendar_ok,
-                    "events_today":  self.news_filter.high_impact_today(currencies),
-                    "next_blackout": self.news_filter.next_blackout(currencies),
-                    "pause_before_min": news_filter.PAUSE_BEFORE_MIN,
-                    "pause_after_min":  news_filter.PAUSE_AFTER_MIN,
-                },
-                "headlines": {
-                    "ok":          feed_ok,
-                    "source":      "Finnhub",
-                    "by_currency": headlines,
-                },
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            })
+            self.publisher.set("news", pub.news_node(
+                calendar_ok=self.news_filter.calendar_ok,
+                events_today=self.news_filter.high_impact_today(currencies),
+                next_blackout=self.news_filter.next_blackout(currencies),
+                pause_before_min=news_filter.PAUSE_BEFORE_MIN,
+                pause_after_min=news_filter.PAUSE_AFTER_MIN,
+                headlines_ok=feed_ok, by_currency=headlines, now=datetime.now(timezone.utc)))
         except Exception as e:
             log.debug(f"Failed to publish news: {e}")
 
     def _update_fast_status(self) -> None:
-        if not self.firebase_enabled:
+        """Step 9: every tick push new activity; every 10 s (or on a control change) the rest."""
+        if not self.firebase_enabled or self.publisher is None:
+            return
+        now = datetime.now(timezone.utc)
+        try:
+            self.publisher.flush_activity()
+            self.publisher.prune_activity(now)
+        except Exception as e:
+            log.debug(f"Activity publish failed (will retry): {e}")
+        now_ts = time_module.time()
+        if not self._force_status and now_ts - self._last_heartbeat < self.HEARTBEAT_INTERVAL:
+            return
+        self._last_heartbeat, self._force_status = now_ts, False
+        try:
+            self._publish_state(now)
+        except Exception as e:
+            log.debug(f"State publish failed (will retry): {e}")
+
+    def _publish_state(self, now: datetime, online: bool = True) -> None:
+        account = mt5.account_info()
+        positions = mt5.positions_get() or ()
+        session = sessions.session_status(now)
+        markets_open = sum(v == "OPEN" for v in self.market_status_cache.values())
+        acct = None
+        if account is not None:
+            acct = pub.account_node(account, MT5_LOGIN, getattr(account, "server", MT5_SERVER),
+                                    _account_type(getattr(account, "server", MT5_SERVER)),
+                                    account_mode(account), len(positions), len(self.orders.orders))
+        trading = (online and not self.halted and not self._guard_code and markets_open > 0
+                   and session["open"])
+        self.publisher.set("bot_status", pub.bot_status_node(
+            online=online, bot_version=BOT_VERSION, control_state=control.load(),
+            trading_active=trading, markets_open=markets_open, session=session, account=acct,
+            last_cycle_at=self._status_local.get("last_cycle_at")), force=True)
+        if account is not None:
+            self.publisher.set("guardrails", pub.guardrails_node(self.guardrails.status(account, now), now))
+        trades = self.ledger.all()
+        v = self.version_info
+        halted_version = bool(self.guardrails._version().get("halted"))
+        self.publisher.set("stats", {
+            "version": version_stats(trades, STRATEGY_VERSION, self.fingerprint, v["start_balance"],
+                                     v["first_start"], halted=halted_version),
+            "today": today_stats(trades, now)})
+        self.publisher.set("trades", {t["trade_id"]: self.ledger.public(t) for t in trades})
+        self.publisher.set("orders", self.orders.public())
+
+    def _publish_strategy(self) -> None:
+        if not self.firebase_enabled or self.publisher is None:
             return
         try:
-            account = mt5.account_info()
-            if not account:
-                return
-            start = (self.guardrails.state.get("daily") or {}).get("start_equity")
-            session_pnl = (account.equity - start) if start else 0.0
-            session_pct = (session_pnl / start * 100) if start else 0.0
-            self.status_ref.update({
-                "balance":         account.balance,
-                "equity":          account.equity,
-                "profit":          account.profit,
-                "open_positions":  self._count_positions(),
-                "session_pnl":     session_pnl,
-                "session_pnl_pct": session_pct,
-                "last_updated":    datetime.now().isoformat(),
-            })
+            self.publisher.set("strategy", pub.strategy_node(
+                Strategy.describe(), self.fingerprint, version_module.exit_rules(),
+                {"risk_per_trade_pct": RISK_PER_TRADE_PCT, "max_trades_per_symbol": MAX_TRADES,
+                 "max_open_total": MAX_OPEN_TOTAL, **limits_dict(self.guardrails.limits)},
+                list(self.universe)))
         except Exception as e:
-            log.debug(f"Fast status update failed: {e}")
+            log.debug(f"Strategy publish failed: {e}")
 
     def _push_alert(self, payload: dict) -> None:
-        if not self.firebase_enabled:
-            return
-        try:
-            self.alerts_ref.push({**payload, "sent_at": datetime.now(timezone.utc).isoformat()})
-        except Exception as e:
-            log.debug(f"Alert push failed: {e}")
+        """Old alert calls → contract activity events (D26)."""
+        kind = payload.get("alert_type")
+        reason = payload.get("error") or payload.get("reason")
+        if kind == "GUARDRAIL":
+            activity.emit("guardrail_on", code=payload.get("code"), reason=reason,
+                          until=payload.get("until"))
+        elif kind == "GUARDRAIL_CLEARED":
+            activity.emit("guardrail_off", code=payload.get("code"),
+                          reason=f"{payload.get('code')} lifted")
+        elif kind == "AUTOTRADING_DISABLED":
+            activity.emit("system", code="AUTOTRADING_OFF", reason=reason)
+        elif kind == "LIVE_ACCOUNT_REFUSED":
+            activity.emit("system", code="LIVE_ACCOUNT_REFUSED", reason=reason)
+        elif kind == "PAIR_DISABLED":
+            activity.emit("system", code="PAIR_DISABLED", reason=f"{payload.get('symbol')}: {reason}")
+        else:
+            activity.emit("system", code=str(kind), reason=reason)
 
     def _count_positions(self, symbol: str | None = None) -> int:
         """Open positions AND pending orders — pending ones still consume risk."""
@@ -894,12 +905,8 @@ class BraveBot:
             return 0
 
     def _update_status(self, data: dict) -> None:
-        if not self.firebase_enabled:
-            return
-        try:
-            self.status_ref.update({**data, "last_updated": datetime.now().isoformat()})
-        except Exception as e:
-            log.debug(f"Status update failed (will retry): {e}")
+        """Local status; bot_status is built from it by _publish_state (step 9)."""
+        self._status_local.update(data)
 
     # ═══════════════════════════════════════════════════════════════
     # MAIN LOOP
@@ -965,6 +972,10 @@ class BraveBot:
         log.info("=" * 60)
 
         self._update_status({"bot_version": BOT_VERSION, "bot_online": True})
+        activity.emit("system", code="BOT_STARTED",
+                      reason=f"{BOT_VERSION} on account ••••{str(MT5_LOGIN)[-4:]}, strategy "
+                             f"{STRATEGY_VERSION} ({self.fingerprint})")
+        self._publish_strategy()
         self._apply_control_state(force=True)
         self._health_check()
 
@@ -987,6 +998,13 @@ class BraveBot:
             # bot_online, not is_running: a shutdown is not an operator's STOP,
             # and nothing reads this back at startup.
             self._update_status({"bot_online": False, "trading_active": False})
+            activity.emit("system", code="BOT_STOPPED", reason="Bot shut down")
+            if self.firebase_enabled and self.publisher is not None:
+                try:
+                    self.publisher.flush_activity()
+                    self._publish_state(datetime.now(timezone.utc), online=False)
+                except Exception as e:
+                    log.debug(f"Final publish failed: {e}")
             try:
                 mt5.shutdown()
             except Exception:

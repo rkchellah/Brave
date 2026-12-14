@@ -2,6 +2,35 @@
 
 ## Current state (2026-12-14) — read before the older notes below
 
+**Bot steps 6b–9 (2026-12-14, latest).** Built and tested with faked MT5 and
+Firebase (188 tests); **not yet run against MT5 or Firebase.** Strategy rules
+are unchanged (`strategy.py` still sends market orders); the app still runs on
+mock data.
+- 6b: daily baseline rebuilt from deal history if offline at 00:00 UTC;
+  `--clear-drawdown-halt` removed (D29).
+- 6c: LangGraph gone; `src/pipeline.py` calls DETECT → NEWS → RISK_CHECK →
+  EXECUTE as plain functions. `langgraph` + its langchain packages uninstalled.
+- 7: `src/exits.py` (17:00 UK close, news exit 10 min, stop/target safety net
+  on bid/ask) every tick, also while stopped; `src/sessions.py` (UK windows,
+  no entry cycle outside them). Reasons use D30 names.
+- Limit orders: `src/orders.py` + `trade_executor.place_limit`; used when a
+  signal has `order_type: "limit"` (strategy v1). Trend-change cancel is
+  inactive until v1 provides a trend.
+- 8/8b: `src/ledger.py` (trades.json, D25 costs from all deals, stats,
+  entry-time pip value = AGENT #21 fix), `src/version.py` (fingerprint incl.
+  exit values; refuses to start on a changed fingerprint, exit code 3).
+- 9: `src/publisher.py` writes the contract nodes under
+  `users/<uid>/accounts/<MT5_LOGIN>/`; `alerts`, `market_status`,
+  `pair_performance` are no longer written. Local `activity.jsonl` is the
+  record; pushes resume after an outage. Rules file gains an `activity/at`
+  index (not deployed).
+- Agent choices: D38 in decision.md.
+- **Next:** owner deploys the rules and runs `--cleanup-firebase`; a first
+  bot run on the ECN demo to see real nodes; then the app switches from mock
+  to Firebase (not done, as asked). App fix needed then: Status shows "Pair
+  cooldown", which has no source in the bot or the contract.
+
+
 **ECN account (2026-12-14, latest — D34–D37):** the ECN demo (1:100) is the
 test account; the Pro demo (68343238) is retired. Built, not yet run on ECN:
 - Per-account data (D35/D36): `MT5_LOGIN` required; logs in

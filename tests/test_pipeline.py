@@ -50,8 +50,21 @@ class Ref:
         self.pushed.append(payload)
 
 
+class Events:
+    """The activity feed, read back from a temporary activity.jsonl."""
+    def __init__(self, path):
+        self.path = path
+
+    @property
+    def pushed(self):
+        import activity
+        return activity.read_from(0, self.path)[0]
+
+
 @pytest.fixture
-def pipe(mt5, monkeypatch):
+def pipe(mt5, monkeypatch, tmp_path):
+    import activity
+    monkeypatch.setattr(activity, "ACTIVITY_PATH", tmp_path / "activity.jsonl")
     rows, sent = [], []
     monkeypatch.setattr(graph, "Strategy", FakeStrategy)
     monkeypatch.setattr(graph, "log_evaluation", lambda *a, **k: None)
@@ -68,7 +81,7 @@ def pipe(mt5, monkeypatch):
         sent.append(signal)
         return {"ok": True, "ticket": 77, "price": 1.10010, "lot": 0.01, "error": None}
     monkeypatch.setattr(graph, "place_order", place_order)
-    return SimpleNamespace(rows=rows, sent=sent, alerts=Ref())
+    return SimpleNamespace(rows=rows, sent=sent, alerts=Events(tmp_path / "activity.jsonl"))
 
 
 def run(pipe, news=None, guards=None):
@@ -89,7 +102,7 @@ def test_news_blackout_blocks_after_detect_and_is_recorded(pipe):
     assert not result["executed"] and not pipe.sent
     assert pipe.rows[-1]["outcome"] == "NEWS_BLOCKED"
     alert = pipe.alerts.pushed[-1]
-    assert alert["alert_type"] == "SETUP_BLOCKED" and alert["blocked_by"] == "news"
+    assert alert["type"] == "setup_blocked" and alert["blocked_by"] == "news"
     assert "CPI" in alert["reason"]
 
 

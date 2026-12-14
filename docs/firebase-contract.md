@@ -2,7 +2,10 @@
 
 **Status:** approved by the owner 2026-12-14, with the changes below (strategy v1, D30–D36).
 The app in `brave-app/` is built against it and runs on **mock data** (`brave-app/src/mock.js`,
-same shapes) until Firebase is connected. The bot side (Ready column) is not built yet.
+same shapes) until Firebase is connected. **The bot publishes every node below since step 9
+(2026-12-14, `src/publisher.py`)**; `tests/test_publisher.py` checks the builders against the
+field tables in this file, so a field added here without code (or the reverse) fails a test.
+The Ready column is kept as history. Not yet run against Firebase.
 **Sources:** the screens in `brave-design-files/` (built screens in `brave-design-files/built/`),
 and decisions D16, D22–D29 and D30–D36 in
 [decision.md](decision.md). Where a PNG differs from a decision, the decision wins (noted inline).
@@ -152,8 +155,9 @@ version is kept; the app filters on `strategy_version`.
 | `profit` | number \| null | MT5 deal profit (prices already include spread and slippage) | 8 |
 | `commission` | number \| null | Opening plus closing deal, negative | 8 |
 | `swap` | number \| null | | 8 |
-| `net` | number \| null | `profit + commission + swap`. The only "result" figure the app shows | 8 |
-| `costs` | number \| null | `commission + swap`, as a positive number ("costs $0.11") | 8 |
+| `fee` | number \| null | MT5 deal fee, if the broker charges one (0 on RoboForex so far) | 8 |
+| `net` | number \| null | `profit + commission + swap + fee`. The only "result" figure the app shows | 8 |
+| `costs` | number \| null | `commission + swap + fee`, as a positive number ("costs $0.11") | 8 |
 | `estimates.spread` | number \| null | Money value of the spread at entry. **Shown as "included in price", never subtracted again** (D25) | 8 |
 | `estimates.slippage` | number \| null | Money value of `slippage_pips`. Same rule | 8 |
 | `r_multiple` | number \| null | | ✅ |
@@ -363,7 +367,8 @@ Deleted by `python src/bot.py --cleanup-firebase` once the new app ships. No scr
 
 As written in `firebase.database.rules.json` (not yet deployed): read `users/{uid}` only as that
 user; write only `users/{uid}/accounts/{account}/commands`, only with `action` of `stop` or
-`start` and a string `timestamp`. Changed 2026-12-14 for D35 (per-account paths).
+`start` and a string `timestamp`. Changed 2026-12-14 for D35 (per-account paths), and for
+step 9: an index on `activity/at`, which the bot's daily 7-day prune queries.
 
 ---
 

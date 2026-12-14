@@ -18,6 +18,19 @@ from safety import LiveAccountError
 
 
 @pytest.fixture(autouse=True)
+def activity_file(tmp_path, monkeypatch):
+    import activity
+    path = tmp_path / "activity.jsonl"
+    monkeypatch.setattr(activity, "ACTIVITY_PATH", path)
+    return path
+
+
+def events(path):
+    import activity
+    return activity.read_from(0, path)[0]
+
+
+@pytest.fixture(autouse=True)
 def clean_control_state():
     control.CONTROL_PATH.unlink(missing_ok=True)
     yield
@@ -155,19 +168,24 @@ def _cmd(action, seconds=0):
     return SimpleNamespace(data={"action": action, "timestamp": ts})
 
 
-def test_app_stop_halts_and_alerts(bot):
-    bot._handle_command(_cmd("stop"))
+def test_app_stop_halts_and_records_activity(bot, activity_file):
+    cmd = _cmd("stop")
+    bot._handle_command(cmd)
     assert bot.halted is True
     assert control.is_halted()
-    assert bot.alerts and bot.alerts[-1]["alert_type"] == "EMERGENCY_STOP"
+    ev = events(activity_file)[-1]
+    assert ev["type"] == "control" and ev["action"] == "stop" and ev["source"] == "app"
+    assert ev["outcome"] == "halted" and ev["issued_at"] == cmd.data["timestamp"]
+    # the app's "sending…" ends when issued_at matches the string it wrote, verbatim
+    assert control.load()["last_command"]["issued_at"] == cmd.data["timestamp"]
 
 
-def test_app_start_clears_manual_stop(bot):
+def test_app_start_clears_manual_stop(bot, activity_file):
     bot._handle_command(_cmd("stop", -10))
     bot._handle_command(_cmd("start", -5))
     assert bot.halted is False
     assert not control.is_halted()
-    assert bot.alerts[-1]["alert_type"] == "APP_START"
+    assert events(activity_file)[-1]["outcome"] == "started"
 
 
 def test_app_start_does_not_clear_a_guardrail_halt(bot, mt5):
@@ -182,7 +200,6 @@ def test_app_start_does_not_clear_a_guardrail_halt(bot, mt5):
     bot._handle_command(_cmd("start", -5))
     assert bot.halted is False                       # the manual stop is gone ...
     assert not bot.guardrails.check(make_account(equity=890.0)).ok   # ... the halt is not
-    assert "still blocks" in bot.alerts[-1]["error"]
 
 
 # ── Guardrails: reported on change, never latched into the manual stop ──
@@ -233,3 +250,35 @@ def test_reconcile_closes_ledger_trade_with_d25_costs_and_bot_reason(bot, mt5, t
     ev = activity.read_from(0, act)[0][-1]
     assert ev["type"] == "trade_closed" and ev["net"] == 0.39 and ev["exit_reason"] == "session_close"
     assert ev["at"] == "2026-12-14T17:00:00+00:00"
+
+
+# ── Step 9: one publish pass writes every contract node ───────────────
+def test_publish_state_writes_all_nodes(bot, mt5, tmp_path):
+    import ledger
+    import orders
+    import publisher as pub
+    written = {}
+
+    class Ref:
+        def __init__(self, node):
+            self.node = node
+
+        def set(self, value):
+            written[self.node] = value
+
+    bot.publisher = pub.Publisher(Ref, activity_path=tmp_path / "a.jsonl")
+    bot.ledger = ledger.Ledger(tmp_path / "trades.json")
+    mt5.orders_get = lambda **k: []
+    bot.orders = orders.OrderBook(mt5, path=tmp_path / "orders.json")
+    bot.version_info = {"start_balance": 100.0, "first_start": "2026-12-14T08:00:00+00:00"}
+    bot.fingerprint = "abc123"
+    bot.market_status_cache = {"EURUSD": "OPEN"}
+    bot._status_local = {"last_cycle_at": "2026-12-14T13:09:58+00:00"}
+    mt5.account_info = lambda: make_account(server="RoboForex-ECN", leverage=100, currency="USD")
+    mt5.positions_get = lambda **k: []
+    bot._publish_state(datetime(2026, 12, 14, 13, 10, tzinfo=timezone.utc))
+    assert set(written) == {"bot_status", "guardrails", "stats", "trades", "orders"}
+    status = written["bot_status"]
+    assert status["account"]["type"] == "ECN" and status["account"]["login"] == 12345678
+    assert status["session"]["name"] == "UK afternoon" and status["trading_active"] is True
+    assert written["stats"]["version"]["verdict"] == "collecting"

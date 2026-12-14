@@ -454,3 +454,14 @@ Made within D30–D36 and the Firebase contract; each can be overruled.
   out (account protection, not strategy). `logs/<account>/versions.json`
   keeps each version's fingerprint, first start and balance at that start;
   a changed fingerprint under the same version stops the bot (exit code 3).
+- **Publisher (step 9, `src/publisher.py`).** Builds each contract node from
+  the bot's own state; a test reads the field tables in
+  `docs/firebase-contract.md` and fails if a builder adds or misses a field.
+  bot_status every 10 s and at once on STOP/START; the other nodes every
+  10 s but only written when changed; activity pushed every tick from
+  `activity.jsonl` (position kept in `activity.published`); entries older
+  than 7 days pruned once a UTC day. `account.type` comes from the server
+  name ("ECN" in RoboForex-ECN). `trading_active` also needs the UK window
+  open. The app's command acknowledgement uses the app's timestamp string
+  exactly as written (`control.json` → `last_command`). `trades` is written
+  whole when it changes; fine at 100s of trades, to revisit if it grows.

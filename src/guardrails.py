@@ -303,10 +303,19 @@ class Guardrails:
         peak    = _float(v.get("peak_equity"))
         equity  = float(account.equity) if account is not None else None
         pause   = (self.state.get("loss_streak") or {}).get("pause_until")
+        until   = None
+        if verdict.code == DAILY_LOSS:
+            until = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), timezone.utc)
+        elif verdict.code == LOSS_STREAK_PAUSE:
+            until = _parse_ts(pause)
+        elif verdict.code == HOURLY_LIMIT:
+            recent = self._trades_last_hour(rows, now)
+            until = min(recent) + timedelta(hours=1) if recent else None
         return {
             "blocked":               not verdict.ok,
             "blocked_code":          verdict.code or None,
             "blocked_reason":        verdict.reason or None,
+            "blocked_until":         until.isoformat() if until else None,
             "daily_loss_pct":        self._daily_loss_pct(account),
             "daily_loss_limit_pct":  self.limits.daily_loss_pct,
             "day_start_equity":      (self.state.get("daily") or {}).get("start_equity"),

@@ -9,6 +9,11 @@
           "$account": {
             "commands": {
               ".write": "auth != null && auth.uid === $uid && newData.hasChildren(['action', 'timestamp']) && (newData.child('action').val() === 'stop' || newData.child('action').val() === 'start') && newData.child('timestamp').isString()"
+            },
+            "activity": {
+              ".indexOn": [
+                "at"
+              ]
             }
           }
         }

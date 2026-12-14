@@ -147,7 +147,20 @@ def handle_app_command(command, path: Path | None = None) -> str:
     outcome, action, ts = _decide(command, path)
     log_event("control", action or "?", SOURCE_APP, outcome,
               issued_at=ts if isinstance(ts, str) else "")
+    if isinstance(ts, str) and action:
+        _record_last_command(action, ts, outcome, path or CONTROL_PATH)
     return outcome
+
+
+def _record_last_command(action: str, issued_at: str, outcome: str, path: Path) -> None:
+    """
+    The app shows "sending…" until bot_status.control.last_command.issued_at
+    equals the timestamp it wrote, so the app's string is kept exactly as sent.
+    """
+    state = load(path)
+    state["last_command"] = {"action": action, "issued_at": issued_at, "outcome": outcome,
+                             "handled_at": _now()}
+    _save(state, path)
 
 
 def _decide(command, path: Path | None) -> tuple[str, str, object]:

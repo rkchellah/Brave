@@ -39,6 +39,8 @@ from typing import Any, TypedDict
 
 import MetaTrader5 as mt5
 
+import activity
+
 from config import MAX_OPEN_TOTAL, MAX_TRADES
 from guardrails import spread_check
 from news_filter import CALENDAR_DOWN, CLEAR
@@ -211,29 +213,9 @@ def node_execute(state: BraveState) -> BraveState:
         result = place_order(symbol, signal, state["config"],
                              comment=f"Brave {signal.get('signal_id', '')}")
 
-    alerts_ref = state.get("firebase", {}).get("alerts_ref")
-    if alerts_ref is not None:
-        try:
-            alerts_ref.push({
-                "alert_type":   "TRADE_EXECUTED" if result["ok"] else "EXECUTION_FAILED",
-                "symbol":       symbol,
-                "direction":    signal["direction"],
-                "signal_id":    signal.get("signal_id", ""),
-                "strategy":     STRATEGY_TAG,
-                "entry_price":  signal["entry_price"],
-                "suggested_sl": signal["suggested_sl"],
-                "suggested_tp": signal["suggested_tp"],
-                "risk_reward_ratio": signal.get("risk_reward_ratio"),
-                "news_blackout": state.get("news_state"),
-                "spread_pips":  state.get("spread_pips"),
-                "ticket":       result["ticket"],
-                "filled_price": result["price"],
-                "lot":          result["lot"],
-                "error":        result["error"],
-                "sent_at":      datetime.now(timezone.utc).isoformat(),
-            })
-        except Exception as e:
-            log.error(f"[EXECUTE] {symbol}: Alert push failed: {e}")
+    if not result["ok"]:
+        activity.emit("trade_failed", symbol=symbol, direction=signal["direction"],
+                      signal_id=signal.get("signal_id", ""), reason=result["error"])
 
     return {
         **state,
@@ -308,26 +290,13 @@ def run_pipeline(symbol: str, config: dict, firebase: dict,
 
 
 def _push_blocked(state: BraveState) -> None:
-    """D26: publish a setup that was detected and then blocked, with the reason."""
-    ref = (state.get("firebase") or {}).get("alerts_ref")
-    if ref is None:
-        return
+    """D26: record a setup that was detected and then blocked, with the reason (activity)."""
     signal = state.get("signal") or {}
     news_blocked = state.get("news_state") != CLEAR
-    try:
-        ref.push({
-            "alert_type": "SETUP_BLOCKED",
-            "symbol":     state.get("symbol", ""),
-            "direction":  signal.get("direction", ""),
-            "signal_id":  signal.get("signal_id", ""),
-            "strategy":   STRATEGY_TAG,
-            "blocked_by": "news" if news_blocked else "risk",
-            "reason":     state.get("news_reason") if news_blocked else state.get("risk_reason"),
-            "spread_pips": state.get("spread_pips"),
-            "sent_at":    datetime.now(timezone.utc).isoformat(),
-        })
-    except Exception as e:
-        log.error(f"[PIPELINE] {state.get('symbol')}: blocked-setup alert failed: {e}")
+    activity.emit("setup_blocked", symbol=state.get("symbol", ""), direction=signal.get("direction", ""),
+                  signal_id=signal.get("signal_id", ""), blocked_by="news" if news_blocked else "risk",
+                  reason=state.get("news_reason") if news_blocked else state.get("risk_reason"),
+                  spread_pips=state.get("spread_pips"))
 
 
 def _log_signal_row(state: BraveState) -> None:
