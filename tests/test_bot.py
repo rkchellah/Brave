@@ -201,3 +201,35 @@ def test_guardrail_change_is_alerted_once_and_cleared(bot, mt5, monkeypatch):
     bot._watch_guardrails()
     assert bot.alerts[-1]["alert_type"] == "GUARDRAIL_CLEARED"
     assert bot.status["paused_reason"] is None
+
+
+# ── Step 8: closed trades reconciled from all their deals ─────────────
+def test_reconcile_closes_ledger_trade_with_d25_costs_and_bot_reason(bot, mt5, tmp_path, monkeypatch):
+    import activity
+    import exits
+    import ledger
+    lg = ledger.Ledger(tmp_path / "trades.json")
+    lg.open_trade(trade_id=501, version="1", fingerprint="abc123", symbol="EURUSD", direction="BUY",
+                  digits=5, point=0.00001, lot=0.01, opened_at="2026-12-14T15:00:00+00:00",
+                  asked_price=1.084, fill_price=1.084, sl=1.083, tp=1.086, tick_value=1.0,
+                  tick_size=0.00001, spread_pips=0.1, spread_pips_at_send=0.1, session="UK afternoon",
+                  news_state="CLEAR")
+    bot.ledger = lg
+    monkeypatch.setattr(exits, "EXITS_PATH", tmp_path / "exits.json")
+    exits.record_exit(501, "session_close", path=tmp_path / "exits.json")
+    act = tmp_path / "activity.jsonl"
+    monkeypatch.setattr(activity, "ACTIVITY_PATH", act)
+    mt5.positions_get = lambda **k: []
+    t_close = int(datetime(2026, 12, 14, 17, 0, tzinfo=timezone.utc).timestamp())
+    mt5.history_deals_get = lambda **k: [
+        SimpleNamespace(entry=0, profit=0, commission=-0.03, swap=0, fee=0, price=1.084, time=t_close - 3600, reason=3),
+        SimpleNamespace(entry=1, profit=0.45, commission=-0.03, swap=0, fee=0, price=1.08445, time=t_close, reason=3),
+    ] if k.get("position") == 501 else []
+
+    assert bot._backfill_closed_fills() == 1
+    t = lg.trades["501"]
+    assert t["status"] == "closed" and t["exit_reason"] == "session_close"
+    assert t["net"] == 0.39 and t["costs"] == 0.06
+    ev = activity.read_from(0, act)[0][-1]
+    assert ev["type"] == "trade_closed" and ev["net"] == 0.39 and ev["exit_reason"] == "session_close"
+    assert ev["at"] == "2026-12-14T17:00:00+00:00"

@@ -73,6 +73,7 @@ class BraveState(TypedDict):
     news_filter:      Any          # news_filter.NewsFilter
     guardrails:       Any          # guardrails.Guardrails
     orders:           Any          # orders.OrderBook (limit entries)
+    send_result:      dict | None  # what trade_executor returned
 
 
 def _abort(state: BraveState, reason: str) -> BraveState:
@@ -201,7 +202,11 @@ def node_execute(state: BraveState) -> BraveState:
         else:
             result = place_limit(symbol, signal, comment=f"Brave {signal.get('signal_id', '')}")
             if result["ok"]:
-                book.add(result["ticket"], symbol, signal, result["lot"], result["digits"])
+                book.add(result["ticket"], symbol,
+                         {**signal, "spread_pips": state.get("spread_pips"),
+                          "spread_pips_at_send": result.get("spread_pips_at_send"),
+                          "news_state": state.get("news_state")},
+                         result["lot"], result["digits"])
     else:
         result = place_order(symbol, signal, state["config"],
                              comment=f"Brave {signal.get('signal_id', '')}")
@@ -232,6 +237,7 @@ def node_execute(state: BraveState) -> BraveState:
 
     return {
         **state,
+        "send_result": result,
         "executed":   result["ok"],
         "mt5_ticket": int(result["ticket"] or 0) if result["ok"] else 0,
         "fill_price": float(result["price"] or 0.0) if result["ok"] else 0.0,
@@ -281,6 +287,7 @@ def run_pipeline(symbol: str, config: dict, firebase: dict,
         "news_filter":  news_filter,
         "guardrails":   guardrails,
         "orders":       orders,
+        "send_result":  None,
     }
 
     try:

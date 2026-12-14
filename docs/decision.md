@@ -434,3 +434,23 @@ Made within D30–D36 and the Firebase contract; each can be overruled.
   `ORDER_TIME_DAY`, so the broker removes any order the bot failed to cancel
   at the end of the server day. Orders and fills are recorded in
   `logs/<account>/orders.json`; events in `activity.jsonl`.
+- **Trade ledger (step 8, `src/ledger.py`).** `logs/<account>/trades.json`
+  holds one record per trade in the contract's `trades/{trade_id}` shape. On
+  close, the result comes from ALL the position's deals: net = profit +
+  commission (opening and closing deals) + swap + fee (D25); the guardrails'
+  trade-log `pnl` is now this net, so the loss streak counts after costs
+  (D29.1). Estimates (spread, slippage) use the tick value stored at entry,
+  never today's (fixes AGENT #21); a better-than-asked fill has slippage
+  estimate $0. Session at entry = the UK window it opened in. An unreadable
+  `trades.json` stops the bot from starting rather than being overwritten.
+- **Stats.** Per version from the ledger: a win is net ≥ $0 (D29); PF is
+  None while there is no loss; PF without the best trade removes the single
+  largest net; max drawdown is of closed-trade equity from the version's
+  start balance; verdict `passed` at 100 trades if PF ≥ 1.30 (the PF-without-
+  best threshold is still the owner's open question, so it does not decide).
+- **Fingerprint (8b, `src/version.py`).** 6 hex characters of a hash over the
+  strategy's name and parameters, the exit values (17:00 UK close, news exit
+  10 min) and the UK entry windows. Guardrails and risk per trade are left
+  out (account protection, not strategy). `logs/<account>/versions.json`
+  keeps each version's fingerprint, first start and balance at that start;
+  a changed fingerprint under the same version stops the bot (exit code 3).

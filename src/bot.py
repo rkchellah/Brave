@@ -82,13 +82,15 @@ from pipeline import STRATEGY_TAG, run_pipeline  # noqa: E402
 import activity  # noqa: E402
 import exits  # noqa: E402
 import orders as orders_module  # noqa: E402
+import version as version_module  # noqa: E402
+from ledger import Ledger, close_from_deals  # noqa: E402
 import sessions  # noqa: E402
 from trade_executor import MAGIC_NUMBER, close_position  # noqa: E402
 from guardrails import HALT_CODES, Guardrails, day_start_from_mt5, limits_dict  # noqa: E402
 from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook, _fb_key  # noqa: E402
 from safety import LiveAccountError, account_mode, require_demo  # noqa: E402
-from strategy import Strategy  # noqa: E402
+from strategy import STRATEGY_VERSION, Strategy  # noqa: E402
 from trade_logger import list_open_fills, log_event, update_row, update_trade_outcome  # noqa: E402
 
 BOT_VERSION = "Brave v4.0"
@@ -135,15 +137,6 @@ def _last_closed_close(symbol: str, timeframe: str) -> float | None:
     return None if rates is None or len(rates) == 0 else float(rates[0]["close"])
 
 
-def _on_limit_fill(order: dict, position) -> None:
-    """A pending limit filled: the trade log row becomes an executed trade."""
-    opened = datetime.fromtimestamp(int(position.time), timezone.utc).isoformat()
-    update_row(order["order_id"], outcome="EXECUTED", entry=position.price_open, timestamp=opened)
-    activity.emit("trade_opened", symbol=order["symbol"], direction=order["direction"],
-                  trade_id=str(position.ticket), lot=float(position.volume),
-                  asked_price=order["price"], fill_price=float(position.price_open))
-
-
 class BraveBot:
     BAR_SECONDS            = 60     # M1 — the execution timeframe
     BAR_CLOSE_DELAY        = 2      # seconds after the bar closes before evaluating
@@ -177,8 +170,9 @@ class BraveBot:
         self.news_filter = NewsFilter()
         self.pairs       = PairBook()
         self.guardrails  = Guardrails(STRATEGY_TAG, day_start=day_start_from_mt5)
+        self.ledger      = Ledger()
         self.orders      = orders_module.OrderBook(mt5, closed_close=_last_closed_close,
-                                                  on_fill=_on_limit_fill)
+                                                  on_fill=self._on_limit_fill)
         self.exits       = exits.ExitManager(mt5, close_position, self.news_filter.next_event_time,
                                              MAGIC_NUMBER)
 
@@ -195,6 +189,14 @@ class BraveBot:
 
         if not self._init_mt5():
             raise RuntimeError("MT5 initialization failed — see log for details")
+
+        # D18: a version's rules may not change without a new STRATEGY_VERSION
+        account = mt5.account_info()
+        self.fingerprint = version_module.fingerprint()
+        self.version_info = version_module.register(STRATEGY_VERSION, account.balance if account else 0.0,
+                                                    fp=self.fingerprint)
+        log.info(f"Strategy {STRATEGY_VERSION} fingerprint {self.fingerprint} "
+                 f"(first started {self.version_info['first_start']})")
 
         self._refresh_universe(force=True)
         log.info("Brave bot ready")
@@ -627,6 +629,9 @@ class BraveBot:
                     signals += 1
                     if result.get("executed"):
                         executed += 1
+                        if (result["signal"].get("order_type") != "limit"
+                                and result.get("send_result")):
+                            self._record_market_fill(symbol, result)
                     elif not result.get("risk_ok"):
                         blocked += 1
             except Exception as e:
@@ -730,67 +735,77 @@ class BraveBot:
         except Exception as e:
             log.debug(f"Reconcile failed: {e}")
 
+    # ── Trade ledger (step 8) ─────────────────────────────────────────
+    def _open_in_ledger(self, symbol: str, ticket, direction: str, asked: float, fill: float,
+                        lot: float, sl: float, tp: float, spread_signal, spread_send, news_state: str,
+                        opened_at: str, zone=None, order_id=None, signal_id: str = "") -> dict | None:
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            log.error(f"[ledger] {symbol} #{ticket}: no symbol info — trade not recorded in trades.json")
+            return None
+        win = sessions.current_window(datetime.fromisoformat(opened_at))
+        trade = self.ledger.open_trade(
+            trade_id=ticket, version=STRATEGY_VERSION, fingerprint=self.fingerprint, symbol=symbol,
+            direction=direction, digits=info.digits, point=info.point, lot=lot, opened_at=opened_at,
+            asked_price=asked, fill_price=fill, sl=sl, tp=tp,
+            tick_value=info.trade_tick_value, tick_size=info.trade_tick_size,
+            spread_pips=spread_signal, spread_pips_at_send=spread_send,
+            session=win[0] if win else None, news_state=news_state, zone=zone,
+            order_id=order_id, signal_id=signal_id)
+        activity.emit("trade_opened", symbol=symbol, direction=direction, trade_id=str(ticket),
+                      trade_number=trade["number"], lot=lot, asked_price=asked, fill_price=fill,
+                      spread_pips=spread_signal)
+        return trade
+
+    def _record_market_fill(self, symbol: str, result: dict) -> None:
+        sent, signal = result["send_result"], result["signal"]
+        self._open_in_ledger(symbol, sent["ticket"], signal["direction"], sent.get("asked") or sent["price"],
+                             sent["price"], sent["lot"], sent["sl"], sent["tp"], result.get("spread_pips"),
+                             sent.get("spread_pips_at_send"), result.get("news_state", ""),
+                             datetime.now(timezone.utc).isoformat(), signal_id=signal.get("signal_id", ""))
+
+    def _on_limit_fill(self, order: dict, position) -> None:
+        """A pending limit filled: trade log row → EXECUTED, and the trade enters the ledger."""
+        opened = datetime.fromtimestamp(int(position.time), timezone.utc).isoformat()
+        update_row(order["order_id"], outcome="EXECUTED", entry=position.price_open, timestamp=opened)
+        sig = order.get("signal") or {}
+        self._open_in_ledger(order["symbol"], position.ticket, order["direction"], order["price"],
+                             float(position.price_open), float(position.volume), order["sl"], order["tp"],
+                             sig.get("spread_pips"), sig.get("spread_pips_at_send"),
+                             sig.get("news_state", "CLEAR"), opened, zone=order.get("zone"),
+                             order_id=order["order_id"], signal_id=sig.get("signal_id", ""))
+
     def _backfill_closed_fills(self) -> int:
-        """Patch exits of closed trades from MT5 history. Returns how many closed."""
-        fills = list_open_fills()
-        if not fills:
+        """
+        Close trades whose position is gone, from ALL their MT5 deals (D25: commission on
+        the opening and closing deals, swap, fee). Returns how many closed.
+        """
+        open_ids = {t["trade_id"] for t in self.ledger.open_trades()}
+        open_ids |= {f["ticket"] for f in list_open_fills() if f["ticket"].isdigit()}
+        if not open_ids:
             return 0
-
-        still_open = {int(p.ticket) for p in (mt5.positions_get() or ()) if getattr(p, "ticket", None)}
-        pending = [f for f in fills if f["ticket"].isdigit() and int(f["ticket"]) not in still_open]
-        if not pending:
-            return 0
-
-        deals = mt5.history_deals_get(datetime.now() - timedelta(days=14),
-                                      datetime.now() + timedelta(hours=1)) or ()
-
-        entry_out    = getattr(mt5, "DEAL_ENTRY_OUT", 1)
-        entry_out_by = getattr(mt5, "DEAL_ENTRY_OUT_BY", 3)
-
-        out_by_ticket: dict[int, list] = {}
-        for deal in deals:
-            if int(getattr(deal, "entry", -1)) not in (entry_out, entry_out_by):
-                continue
-            pos_id   = int(getattr(deal, "position_id", 0) or 0)
-            order_id = int(getattr(deal, "order", 0) or 0)
-            if pos_id:
-                out_by_ticket.setdefault(pos_id, []).append(deal)
-            if order_id and order_id != pos_id:
-                out_by_ticket.setdefault(order_id, []).append(deal)
-
+        still_open = {str(p.ticket) for p in (mt5.positions_get() or ()) if getattr(p, "ticket", None)}
         bot_closes = exits.load_exits()
         closed = 0
-        for fill in pending:
-            ticket = int(fill["ticket"])
-            outs = sorted(out_by_ticket.get(ticket) or [], key=lambda d: int(getattr(d, "time", 0) or 0))
-            if not outs:
-                continue
-            last = outs[-1]
-            exit_price  = float(getattr(last, "price", 0) or 0)
-            reason_code = getattr(last, "reason", None)
-            exit_reason = exits.classify_close(None if reason_code is None else int(reason_code),
-                                               (bot_closes.get(str(ticket)) or {}).get("reason"))
-            pnl = sum(float(getattr(d, "profit", 0) or 0) + float(getattr(d, "swap", 0) or 0)
-                      + float(getattr(d, "commission", 0) or 0) for d in outs)
-            exit_time = datetime.fromtimestamp(int(getattr(last, "time", 0) or 0), tz=timezone.utc).isoformat()
-
-            row = update_trade_outcome(ticket, exit_price=f"{exit_price:.5f}", exit_reason=exit_reason,
-                                       pnl=f"{pnl:.2f}", exit_time=exit_time)
-            if row is None:
+        for tid in sorted(open_ids - still_open):
+            deals = mt5.history_deals_get(position=int(tid))
+            totals = close_from_deals(deals)
+            if totals is None:
+                continue                    # history not synced yet; next pass
+            reason = exits.classify_close(totals["deal_reason"], (bot_closes.get(tid) or {}).get("reason"))
+            trade = self.ledger.close_trade(tid, totals, reason)
+            row = update_trade_outcome(tid, exit_price=totals["exit_price"], exit_reason=reason,
+                                       pnl=f"{totals['net']:.2f}", exit_time=totals["closed_at"])
+            if trade is None and row is None:
                 continue
             closed += 1
-            log.info(f"[reconcile] {row.get('symbol')} ticket {ticket} closed — {exit_reason} "
-                     f"@ {exit_price:.5f}  pnl={pnl:.2f}  R={row.get('r_multiple') or '?'}")
-            self._push_alert({
-                "alert_type":  "TRADE_CLOSED",
-                "symbol":      row.get("symbol", ""),
-                "direction":   row.get("direction", ""),
-                "ticket":      ticket,
-                "exit_reason": exit_reason,
-                "exit_price":  exit_price,
-                "pnl":         round(pnl, 2),
-                "r_multiple":  row.get("r_multiple", ""),
-            })
+            symbol = (trade or row).get("symbol", "")
+            log.info(f"[reconcile] {symbol} #{tid} closed — {reason} @ {totals['exit_price']} "
+                     f"net {totals['net']:+.2f} (costs {totals['costs']:.2f})")
+            activity.emit("trade_closed", now=datetime.fromisoformat(totals["closed_at"]),
+                          symbol=symbol, direction=(trade or row).get("direction", ""), trade_id=tid,
+                          trade_number=(trade or {}).get("number"), exit_reason=reason,
+                          net=totals["net"], costs=totals["costs"])
         return closed
 
     def _publish_pair_performance(self) -> None:
@@ -1055,6 +1070,9 @@ if __name__ == "__main__":
     except LiveAccountError as e:
         log.critical(f"REFUSING TO TRADE — {e}")
         sys.exit(2)
+    except version_module.FingerprintMismatch as e:
+        log.critical(f"REFUSING TO START — {e}")
+        sys.exit(3)
     except Exception as e:
         log.error(f"Failed to start: {e}")
         traceback.print_exc()

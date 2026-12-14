@@ -212,7 +212,7 @@ def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave")
         if direction == "SELL" and not (tp < price < sl):
             raise ExecutionError(f"[{symbol}] Price moved past SL/TP (tp={tp}, price={price}, sl={sl})")
 
-        spread_ok, spread_reason, _ = spread_check(info, tick, direction, tp)
+        spread_ok, spread_reason, spread_at_send = spread_check(info, tick, direction, tp)
         if not spread_ok:
             raise ExecutionError(f"[{symbol}] At send: {spread_reason}")
 
@@ -252,7 +252,9 @@ def place_order(symbol: str, signal: dict, config: dict, comment: str = "Brave")
         log_execution(symbol, signal, lot, ticket, fill_price, sl, tp, account)
 
         return {"ok": True, "ticket": ticket, "price": fill_price, "lot": lot,
-                "sl": sl, "tp": tp, "retcode": result.retcode, "error": None}
+                "sl": sl, "tp": tp, "asked": price, "digits": info.digits,
+                "spread_pips_at_send": None if spread_at_send is None else round(spread_at_send, 2),
+                "retcode": result.retcode, "error": None}
 
     except ExecutionError as e:
         log.error(str(e))
@@ -302,7 +304,7 @@ def place_limit(symbol: str, signal: dict, comment: str = "Brave") -> dict:
         if (direction == "BUY" and not price < tick.ask) or (direction == "SELL" and not price > tick.bid):
             raise ExecutionError(f"[{symbol}] Limit {price} is on the wrong side of the market "
                                  f"(bid {tick.bid}, ask {tick.ask})")
-        spread_ok, spread_reason, _ = spread_check(info, tick, direction, tp)
+        spread_ok, spread_reason, spread_at_send = spread_check(info, tick, direction, tp)
         if not spread_ok:
             raise ExecutionError(f"[{symbol}] At send: {spread_reason}")
         _respect_stops_level(symbol, price, sl, tp, info)
@@ -328,7 +330,9 @@ def place_limit(symbol: str, signal: dict, comment: str = "Brave") -> dict:
             return _failure(symbol, result.retcode, getattr(result, "comment", "") or "Order rejected")
         ticket = getattr(result, "order", 0)
         return {"ok": True, "ticket": ticket, "price": price, "lot": lot, "sl": sl, "tp": tp,
-                "digits": info.digits, "retcode": result.retcode, "error": None}
+                "asked": price, "digits": info.digits,
+                "spread_pips_at_send": None if spread_at_send is None else round(spread_at_send, 2),
+                "retcode": result.retcode, "error": None}
     except ExecutionError as e:
         log.error(str(e))
         return _failure(symbol, None, str(e))
