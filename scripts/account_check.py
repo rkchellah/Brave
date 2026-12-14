@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -68,6 +69,11 @@ def snapshot(mt5, info) -> dict:
             continue
         mt5.symbol_select(s.name, True)
         s = mt5.symbol_info(s.name)
+        for _ in range(10):   # a newly selected symbol has no quote for a moment
+            if s.trade_tick_value > 0 and mt5.symbol_info_tick(s.name) is not None:
+                break
+            time.sleep(1)
+            s = mt5.symbol_info(s.name)
         pip = s.point * 10 if s.digits in (3, 5) else s.point
         out["symbols"][pair] = {
             "name": s.name, "digits": s.digits, "point": s.point,

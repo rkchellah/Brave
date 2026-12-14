@@ -57,6 +57,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--account", type=int, required=True)
     ap.add_argument("--days", type=int, default=5)
+    ap.add_argument("--sample-now", action="store_true",
+                    help="print one sample now (any hour) and exit; writes nothing")
     args = ap.parse_args()
 
     import MetaTrader5 as mt5
@@ -71,6 +73,17 @@ def main():
         mt5.symbol_select(s.name, True)
         pip = s.point * 10 if s.digits in (3, 5) else s.point
         names[pair] = (s.name, pip)
+
+    if args.sample_now:
+        now = time.time()
+        for pair, (name, pip) in names.items():
+            t = mt5.symbol_info_tick(name)
+            age = now - zr.server_to_utc(int(t.time)) if t else None
+            print(f"{pair:7} {name:8} bid {t.bid if t else '-'} ask {t.ask if t else '-'} "
+                  f"spread {((t.ask - t.bid) / pip) if t else float('nan'):.2f} pips, tick age {age:.0f}s"
+                  f"{' STALE' if age is not None and age > STALE_SECONDS else ''}")
+        mt5.shutdown()
+        return
 
     out = ROOT / "logs" / "accounts" / str(args.account) / "costs" / "spreads.csv"
     out.parent.mkdir(parents=True, exist_ok=True)

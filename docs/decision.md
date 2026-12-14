@@ -374,7 +374,7 @@ account type and pairs; the owner calibrates 30–50 drawn zones.
 **Status:** zone scan built and run 2026-12-14 (scripts/zone_scan.py); waiting for the owner's review of the report and charts.
 
 ### D34 — The ECN demo is the test account (Owner) — decides the account question in D33
-**Decision:** the RoboForex **ECN demo** (leverage 1:100) is the test account.
+**Decision:** the RoboForex **ECN demo**, account **67322577** (leverage 1:100), is the test account.
 If v1 passes, live is also ECN. The Pro demo is retired: nothing new runs on it.
 `bot.py`, `scripts/zone_scan.py` and the tests point at the ECN account.
 **Status:** code changes 2026-12-14; waiting for the ECN login/server to verify
