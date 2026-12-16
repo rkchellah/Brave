@@ -177,6 +177,8 @@ class Structure:
     range_lo: np.ndarray       #           DOWN = latest low since the protected high
     last_high: np.ndarray      # latest significant swing high known (price), NaN if none
     last_low: np.ndarray       # latest significant swing low known (price), NaN if none
+    last_high_idx: np.ndarray  # bar of that swing high; -1 if none
+    last_low_idx: np.ndarray   # bar of that swing low; -1 if none
     events: list = field(default_factory=list)  # (bar, "BOS up"/"reversal down"/...)
 
 
@@ -204,6 +206,8 @@ def structure(high, low, close, atr_values=None, side: int = SWING_SIDE) -> Stru
     rlo = np.full(n, np.nan)
     lhi = np.full(n, np.nan)
     llo = np.full(n, np.nan)
+    lhi_idx = np.full(n, -1, dtype=int)
+    llo_idx = np.full(n, -1, dtype=int)
     events = []
 
     state = NONE
@@ -259,11 +263,11 @@ def structure(high, low, close, atr_values=None, side: int = SWING_SIDE) -> Stru
             prot[t], prot_idx[t] = high[p_idx], p_idx
             rhi[t], rlo[t] = high[p_idx], low[p_idx:t + 1].min()
         if hs is not None:
-            lhi[t] = hs.price
+            lhi[t], lhi_idx[t] = hs.price, hs.idx
         if ls is not None:
-            llo[t] = ls.price
+            llo[t], llo_idx[t] = ls.price, ls.idx
 
-    return Structure(trend, prot, prot_idx, rhi, rlo, lhi, llo, events)
+    return Structure(trend, prot, prot_idx, rhi, rlo, lhi, llo, lhi_idx, llo_idx, events)
 
 
 def trend_flips(trend: np.ndarray, t: int, lookback: int = RANGE_LOOKBACK) -> int:
@@ -402,16 +406,35 @@ def impulse_break(zone: Zone, high, low, close, atr_values, struct_level: float)
     return None, "Z5 no break yet (end of data)"
 
 
+def leg_start(zone: Zone, zst: Structure) -> int:
+    """
+    Z8 lookback (D40): first bar of the current leg on the zone's own
+    timeframe, as known at the zone candle. Ep.4 21:38, 14:24; Ep.2 10:07,
+    27:35.
+    - The protected level (S4 on the zone timeframe) when that trend is the
+      zone's direction (protected low for demand, protected high for supply).
+    - Otherwise (owner's choice C1 = 2): the last significant swing on the
+      zone timeframe (swing low for demand, swing high for supply).
+    - AGENT: neither known yet (start of data) = 0, so every imbalance counts.
+    """
+    c = zone.candle
+    if zst.trend[c] == zone.direction and zst.protected_idx[c] >= 0:
+        return int(zst.protected_idx[c])
+    idx = zst.last_low_idx[c] if zone.direction == UP else zst.last_high_idx[c]
+    return int(idx) if idx >= 0 else 0
+
+
 def trap_gap(zone: Zone, gaps: list[Gap], t: int, since_idx: int,
              eligible: set[int] | None = None) -> Gap | None:
     """
     Z8 TRAP: an unfilled imbalance behind the zone (toward the extreme) at
-    bar t. AGENT: only same-direction imbalances formed after `since_idx`
-    (the H1 protected level, mapped to the zone timeframe) and lying at least
-    partly beyond the zone's far edge count.
+    bar t. Only same-direction imbalances formed at or after `since_idx` and
+    lying at least partly beyond the zone's far edge count; any size counts
+    (Ep.4 25:06).
 
-    `eligible` (lever test, not the v1 rule): if given, only imbalance
-    candles in this set count, e.g. those leading into another valid zone.
+    `eligible`: if given, only imbalance candles in this set count. D40 passes
+    the imbalance candles of zones whose impulse broke structure (Z5) by bar
+    t (Ep.4 23:21, 25:14); None = any imbalance (the rule before D40).
     """
     for g in gaps:
         if g.direction != zone.direction or g.i >= zone.first or g.i < since_idx:

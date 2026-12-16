@@ -154,8 +154,6 @@ def test_chart_png_is_the_same_for_accepted_and_rejected(tmp_path):
     gaps = cr.zr.find_gaps(z["high"], z["low"])
     zst = cr.zr.structure(z["high"], z["low"], z["close"], cr.zr.atr(z["high"], z["low"], z["close"]))
     spec = {"pip": 0.0001, "spread_pips": 0.2, "allin_pips": 0.2, "pip_value_lot": 10.0}
-    h1_time = z["time"][::4]
-    h1_protected = np.full(len(h1_time), 50)
     zone = next(zn for zn in cr.zr.find_zones(z["high"], z["low"], gaps)
                 if zn.candle > 300 and cr.zr.first_touch(zn, z["high"], z["low"], zn.last + 1)[0])
     touch = cr.zr.first_touch(zone, z["high"], z["low"], zone.last + 1)[0]
@@ -167,7 +165,7 @@ def test_chart_png_is_the_same_for_accepted_and_rejected(tmp_path):
                     trap=gaps[0], plans={})
     pngs = []
     for k, rec in enumerate((accepted, rejected)):
-        ctx = cr.chart_context(rec, z, spec, h1_time, h1_protected, zst)
+        ctx = cr.chart_context(rec, z, spec, zst)
         assert ctx["end"] == touch and ctx["plan"] is not None
         cr.draw(rec, z, spec, tmp_path / f"{k}.png", ctx)
         pngs.append((tmp_path / f"{k}.png").read_bytes())

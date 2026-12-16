@@ -2,6 +2,14 @@
 
 ## Current state (2026-12-14) — read before the older notes below
 
+**2026-12-16: Z8 changed (D40).** Calibration round 2 pointed at Z8; the
+owner checked JeaFx Ep.2/3/4 transcripts and approved the narrowed rule:
+lookback = current leg on the zone timeframe (C1 = 2: last swing if the trend
+is against the zone), and only imbalances of zones that broke structure
+count. See `docs/proposal-z8.md` and D40. Still parked: #06 (0.2-pip target,
+Section 6), #13/#15 (minimum zone height), costs ASSUMED until the ECN spread
+logging, Ep.3 extreme-zone-only limits (not decided).
+
 **Where things stand (2026-12-14, afternoon).** Bot steps 6b–9 plus the
 owner's D38/D39 decisions are built and tested (245 tests). **Real
 observe-only runs on the ECN demo 67322577 have happened** (from 09:08 SAST

@@ -13,7 +13,7 @@ It attaches to the terminal that is already running and logged in, and
 refuses anything that is not a demo account.
 
     .venv\\Scripts\\python.exe scripts\\zone_scan.py --account N                 # 6 months, 40 charts
-    .venv\\Scripts\\python.exe scripts\\zone_scan.py --account N --levers        # + the six levers
+    .venv\\Scripts\\python.exe scripts\\zone_scan.py --account N --levers        # + the seven levers
     .venv\\Scripts\\python.exe scripts\\zone_scan.py --account N --assumed-cost 0.56 --charts 0
 
 Needs measured costs (spread_log.py + costs_report.py) unless --assumed-cost
@@ -70,6 +70,7 @@ class Options:
     use_h4: bool = True           # S8: H4 and H1 must agree
     s9: bool = True               # S9: discount / premium half
     z8_valid_only: bool = False   # Z8 counts only imbalances leading into another valid zone
+    z8_legacy: bool = False       # Z8 as before D40: H1 protected level lookback, any imbalance
     zone_tfs: tuple = ("M15", "M5")
     pairs: tuple = tuple(PAIRS)
 
@@ -80,8 +81,9 @@ LEVERS = [
     replace(BASELINE, name="2. Trend from H1 only (S8 off)", use_h4=False),
     replace(BASELINE, name="3. Eight majors (+AUDUSD, NZDUSD, USDCHF, EURGBP)", pairs=tuple(PAIRS + EXTRA_PAIRS)),
     replace(BASELINE, name="4. S9 off", s9=False),
-    replace(BASELINE, name="5. Z8 narrowed (only imbalances leading into another valid zone)", z8_valid_only=True),
+    replace(BASELINE, name="5. Z8 narrowed further (only imbalances of zones that became valid)", z8_valid_only=True),
     replace(BASELINE, name="6. Zone timeframe H1, ProCent sizing", lot=0.001, zone_tfs=("H1",)),
+    replace(BASELINE, name="7. Z8 as before D40 (H1 protected level, any imbalance)", z8_legacy=True),
 ]
 
 
@@ -296,9 +298,19 @@ def scan_pair_tf(symbol, tf, z, h4, h1, h4b, h1b, spec, window_start, opts: Opti
     gaps = zr.find_gaps(hi, lo)
     live = LiveGaps(gaps)
     zones = zr.find_zones(hi, lo, gaps)   # ordered by their first imbalance candle
+    # Z5 for every zone, before or in the window: D40's Z8 counts only the
+    # imbalance candles of zones whose impulse broke structure, by that bar.
+    breaks, broke_gaps = [], {}           # broke_gaps: imbalance candle -> bar its zone broke structure
+    for zone in zones:
+        level = zst.last_high[zone.candle] if zone.direction == UP else zst.last_low[zone.candle]
+        b = zr.impulse_break(zone, hi, lo, cl, a, level)
+        breaks.append(b)
+        if b[0] is not None:
+            for i in range(zone.first, zone.last + 1):
+                broke_gaps[i] = b[0]
     valid_gaps: dict[int, int] = {}       # imbalance candle -> bar its zone became valid
     out = []
-    for zone in zones:
+    for zone, (v, why) in zip(zones, breaks):
         d = zone.direction
         rec = {"symbol": symbol, "tf": tf, "zone": zone, "dir": "demand" if d == UP else "supply",
                "time": int(tm[zone.candle]), "height_pips": zone.height / spec["pip"],
@@ -309,9 +321,7 @@ def scan_pair_tf(symbol, tf, z, h4, h1, h4b, h1b, spec, window_start, opts: Opti
         elif not opts.z8_valid_only:
             continue
 
-        # Z5
-        level = zst.last_high[zone.candle] if d == UP else zst.last_low[zone.candle]
-        v, why = zr.impulse_break(zone, hi, lo, cl, a, level)
+        # Z5 (computed above)
         if v is None:
             rec["reason"] = why
             continue
@@ -328,10 +338,17 @@ def scan_pair_tf(symbol, tf, z, h4, h1, h4b, h1b, spec, window_start, opts: Opti
             continue
         rec["passed"].append(f"S4/S7/S8/Z6 {'H4+H1' if opts.use_h4 else 'H1'} {TREND_NAME[d]}")
 
-        # Z8 trap, looking back to the H1 protected level
-        p_time = h1b["time"][h1.protected_idx[i1]]
-        since = int(np.searchsorted(tm, p_time, side="left"))
-        eligible = {i for i, va in valid_gaps.items() if va <= v} if opts.z8_valid_only else None
+        # Z8 trap (D40): look back to the start of the current leg on the zone
+        # timeframe; count only imbalances of zones that broke structure by v.
+        if opts.z8_legacy:
+            since = int(np.searchsorted(tm, h1b["time"][h1.protected_idx[i1]], side="left"))
+            eligible = None
+        else:
+            since = zr.leg_start(zone, zst)
+            eligible = {i for i, b in broke_gaps.items() if b <= v}
+        if opts.z8_valid_only:
+            valid = {i for i, va in valid_gaps.items() if va <= v}
+            eligible = valid if eligible is None else eligible & valid
         trap = zr.trap_gap(zone, live.at(v), v, since, eligible)
         if trap is not None:
             rec["reason"] = "Z8 trap: unfilled imbalance behind the zone"
@@ -630,7 +647,7 @@ AGENT_CHOICES = [
     "Z5: the impulse ends at the first pullback of 1 x ATR from its extreme; no body close beyond structure by then = rejected.",
     "Z7: an imbalance is filled only when a wick crosses its whole height; partial fills keep it alive.",
     "Z7/Z9: reaching the near edge = first touch = the entry; the zone is used up whether or not a trade was allowed then.",
-    "Z8: traps are same-direction unfilled imbalances formed after the H1 protected level, lying at least partly beyond the far edge.",
+    "Z8 (D40, owner-approved): traps are same-direction unfilled imbalances, any size, lying at least partly beyond the far edge, formed since the start of the current leg on the zone timeframe (its protected level if that trend is the zone's direction, else its last swing low/high, C1 = 2; from the start of data if neither is known yet), and belonging to a zone whose impulse broke structure (Z5) by the time the zone became valid.",
     "Section 5: the stop is pushed beyond ANY unfilled imbalance it would sit inside (either direction), plus the same buffer.",
     "Section 6: an opposing imbalance's target is its near side (where price reaches it first).",
     # How the scan models time and fills (scripts/zone_scan.py)
@@ -722,7 +739,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--months", type=int, default=6)
     ap.add_argument("--charts", type=int, default=40)
-    ap.add_argument("--levers", action="store_true", help="also run the six one-change levers (counts only)")
+    ap.add_argument("--levers", action="store_true", help="also run the seven one-change levers (counts only)")
     ap.add_argument("--account", type=int, required=True, help="the ECN demo account number (D34)")
     ap.add_argument("--assumed-cost", type=float, default=None,
                     help="preview only: use this many pips instead of measured costs (labelled ASSUMED)")

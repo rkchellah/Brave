@@ -561,3 +561,40 @@ Made within D30–D36 and the Firebase contract; each can be overruled.
   Preview states card are removed. STOP/START write `commands` per the
   contract. Absent fields are read as null (`src/normalize.js`). "Now" uses
   the server clock offset (`.info/serverTimeOffset`).
+
+### D40 — Z8 trap rule narrowed to the source (Owner, built by Agent)
+
+Owner approved in writing on 2026-12-16 ("Approve, C1 = 2") after the Z8 deep
+review of calibration round 2. Proposal, citations and measurements:
+`docs/proposal-z8.md`. Replaces AGENT #14.
+
+- **Lookback:** the start of the current leg on the zone's own timeframe
+  (M15/M5) at the zone candle: its protected level when that trend is the
+  zone's direction (Ep.4 21:38, 14:24; Ep.2 10:07, 27:35). Before D40 it was
+  the H1 protected level (24 to 3,174 bars back on the review charts).
+- **C1 = 2:** when the zone-timeframe trend is not the zone's direction, the
+  leg starts at the last significant swing on that timeframe (swing low for
+  demand, swing high for supply). Agent: no swing known yet = start of data.
+- **What counts:** only an unfilled same-direction imbalance behind the far
+  edge that belongs to another zone whose impulse broke structure (Z5) by the
+  time our zone became valid (Ep.4 23:21–23:54, 25:14–25:23). Any size still
+  counts (Ep.4 25:06). Before D40 any imbalance counted.
+- Built: `zone_rules.leg_start`, `Structure.last_high_idx/last_low_idx`,
+  `zone_scan.py` (Z5 for every zone first, then Z8; AGENT_CHOICES #14
+  rewritten; lever 7 = Z8 as before D40), `calibration_review.py` (Z8 step
+  text, chart lookback). Tests added in `tests/test_zone_rules.py`.
+- 6-month scan (2026-12-16 09:02 UK, 4 majors, costs ASSUMED 0.2 pips,
+  counts only, `logs/accounts/67322577/calibration/levers_report.md`):
+  setups 28 before D40 (lever 7: M15 9, M5 19; 0.21/day) -> 152 with D40
+  (M15 32, M5 120; 1.15/day). Valid zones 196 -> 2,392. Z8 still rejects
+  about 4,000 zones (about 7,200 before). Lever 7 reproduces the old
+  baseline's 28, so the old rule is intact for comparison.
+- Effect on the 8 Z8 charts of review round 2: 02 and 05 now pass Z8; 12, 14,
+  21, 23, 29, 35 stay rejected (another structure-breaking zone 2–50 bars
+  behind). The bot (`src/`) does not use these rules yet: no trading change.
+- The round-2 review set (`logs/calibration/review_items.json`) was built
+  under the old Z8; `calibration_review.py redraw` will now refuse it (rule
+  results differ), as designed.
+- Owner to update `brave-strategy-v1.md` Z8 wording on Drive.
+- Separate, not decided: Ep.3 37:21–40:07 (limit orders only at the extreme
+  zone of the leg); S4 citation should be Ep.2 10:07–10:41, 27:35–27:40.

@@ -212,6 +212,44 @@ def test_z8_trap_unfilled_imbalance_behind_zone():
     assert zr.trap_gap(z, [behind], t=12, since_idx=0, eligible={4}) is behind
 
 
+def test_z8_d40_only_structure_breaking_zones_and_any_size():
+    """D40: an imbalance counts only if its zone broke structure; a 0.1-pip one still counts."""
+    z = zr.Zone(UP, candle=10, first=11, last=11, near=1.1005, far=1.0990)
+    tiny = zr.Gap(4, UP, 1.09800, 1.09801, fill=100)        # 0.1 pip, behind the zone
+    assert zr.trap_gap(z, [tiny], t=12, since_idx=0, eligible={4}) is tiny     # its zone broke structure
+    assert zr.trap_gap(z, [tiny], t=12, since_idx=0, eligible=set()) is None   # its zone did not
+    assert zr.trap_gap(z, [tiny], t=12, since_idx=5, eligible={4}) is None     # before the leg start
+
+
+def _structure(trend, prot_idx, lhi_idx, llo_idx):
+    n = len(trend)
+    nan = np.full(n, np.nan)
+    return zr.Structure(np.array(trend), nan, np.array(prot_idx), nan, nan, nan, nan,
+                        np.array(lhi_idx), np.array(llo_idx))
+
+
+def test_z8_leg_start_protected_level_then_last_swing():
+    demand = zr.Zone(UP, candle=2, first=3, last=3, near=1.1, far=1.09)
+    supply = zr.Zone(DOWN, candle=2, first=3, last=3, near=1.1, far=1.11)
+    # zone-timeframe trend agrees: the protected level is the leg start
+    up = _structure([UP] * 4, [1] * 4, [0] * 4, [0] * 4)
+    assert zr.leg_start(demand, up) == 1
+    # trend against the zone (C1 = 2): the last swing high for supply
+    assert zr.leg_start(supply, _structure([UP] * 4, [1] * 4, [0, 0, 2, 2], [-1] * 4)) == 2
+    # no trend, no swing known yet: from the start of data
+    assert zr.leg_start(supply, _structure([NONE] * 4, [-1] * 4, [-1] * 4, [-1] * 4)) == 0
+
+
+def test_structure_records_swing_bars():
+    h, lo, c = path([1.10, 1.12, 1.105, 1.13, 1.11])
+    st = zr.structure(h, lo, c)
+    for t in range(len(c)):
+        if st.last_high_idx[t] >= 0:
+            assert h[st.last_high_idx[t]] == st.last_high[t]
+        if st.last_low_idx[t] >= 0:
+            assert lo[st.last_low_idx[t]] == st.last_low[t]
+
+
 def test_first_touch_and_z10_same_bar():
     z = demand_zone()
     h = np.array([1.1050, 1.1040, 1.1030, 1.1020])

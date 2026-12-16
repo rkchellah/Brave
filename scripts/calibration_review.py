@@ -21,7 +21,7 @@ Charts never show the result: every chart ends BEFORE the bar where price
 first comes back to the near edge (the entry), so no bar after it is drawn.
 Charts never show the verdict either (2026-12-16): every chart is drawn the
 same way from the zone and the bars alone - one panel or two by time to the
-return, every unfilled imbalance since the H1 protected level in one neutral
+return, every unfilled imbalance since the start of the leg (Z8's lookback, D40) in one neutral
 grey (the Z8 trap is not marked), stop and target as priced on the last
 drawn bar, no Z5 break line, no rule wording. test_chart_png_is_the_same_
 for_accepted_and_rejected checks it.
@@ -109,7 +109,8 @@ STEPS = [
      "H4 and H1 trends agree (S8), H1 is not ranging (S7), and the zone is on the trend's side (Z6).",
      ["swing_tie", "s2", "s4", "s6", "startup", "s5", "htf_time"]),
     ("z8", "Z8", "No trap left behind",
-     "No unfilled same-direction imbalance between the H1 protected level and the zone's far edge.",
+     "No unfilled same-direction imbalance behind the zone's far edge from another zone that broke "
+     "structure, counted since the start of the current leg on the zone's timeframe.",
      ["s4", "z8"]),
     ("touch", "Z7 Z9", "First touch",
      "Price came back to the near edge (the entry). Only this first touch may trade.",
@@ -266,19 +267,14 @@ def spans(rec, n, high=None, low=None) -> tuple[list[tuple[int, int]], int | Non
     return [(left, touch)], touch
 
 
-def lookback_start(rec, z, h1_time, h1_protected_idx) -> int:
+def lookback_start(rec, zst) -> int:
     """
-    First bar whose imbalances are drawn: the H1 protected level when the
-    zone candle closed (the Z8 rule's own lookback, the same for every chart),
-    or the chart's left edge if that is earlier.
+    First bar whose imbalances are drawn: the start of the current leg on the
+    zone timeframe (Z8's own lookback, D40, the same for every chart), or the
+    chart's left edge if that is earlier.
     """
-    tm = z["time"]
-    decided = int(tm[rec["zone"].candle]) + zs.TF_SECONDS[rec["tf"]]
-    i1 = zs.htf_index(h1_time, zs.TF_SECONDS["H1"], decided)
     left = max(0, rec["zone"].candle - LEFT_BARS)
-    if i1 < 0 or h1_protected_idx[i1] < 0:
-        return left
-    return min(left, int(np.searchsorted(tm, h1_time[h1_protected_idx[i1]], side="left")))
+    return min(left, zr.leg_start(rec["zone"], zst))
 
 
 def chart_gaps(zone, gaps, since: int, sp: list[tuple[int, int]]) -> list:
@@ -305,7 +301,7 @@ def chart_plan(rec, z, gaps, zst, spec, end: int | None) -> dict | None:
     return zs.price_plan(zone, zs.LiveGaps(gaps).at(k), k, swing, spec)
 
 
-def chart_context(rec, z, spec, h1_time, h1_protected_idx, zst) -> dict:
+def chart_context(rec, z, spec, zst) -> dict:
     """Everything a chart draws besides the bars: computed the same way for every zone."""
     sp, end = spans(rec, len(z["close"]), z["high"], z["low"])
     gaps = zr.find_gaps(z["high"], z["low"])
@@ -313,7 +309,7 @@ def chart_context(rec, z, spec, h1_time, h1_protected_idx, zst) -> dict:
     level = (zst.last_high if zone.direction == UP else zst.last_low)[zone.candle]
     level = None if level is None or (isinstance(level, float) and np.isnan(level)) else float(level)
     return {"spans": sp, "end": end, "level": level,
-            "gaps": chart_gaps(zone, gaps, lookback_start(rec, z, h1_time, h1_protected_idx), sp),
+            "gaps": chart_gaps(zone, gaps, lookback_start(rec, zst), sp),
             "plan": chart_plan(rec, z, gaps, zst, spec, end)}
 
 
@@ -480,9 +476,7 @@ def draw_all(picks, data, cache, specs, out: Path) -> list:
         z, key = data[cell(rec)], cell(rec)
         if key not in zst_cache:
             zst_cache[key] = zr.structure(z["high"], z["low"], z["close"], zr.atr(z["high"], z["low"], z["close"]))
-        c = cache[rec["symbol"]]
-        ctx = chart_context(rec, z, specs[rec["symbol"]], c["bars"]["H1"]["time"], c["h1"].protected_idx,
-                            zst_cache[key])
+        ctx = chart_context(rec, z, specs[rec["symbol"]], zst_cache[key])
         check_plan(rec, ctx)
         png = png_name(k, rec)
         draw(rec, z, specs[rec["symbol"]], out / png, ctx)
