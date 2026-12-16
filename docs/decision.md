@@ -598,3 +598,43 @@ review of calibration round 2. Proposal, citations and measurements:
 - Owner to update `brave-strategy-v1.md` Z8 wording on Drive.
 - Separate, not decided: Ep.3 37:21–40:07 (limit orders only at the extreme
   zone of the leg); S4 citation should be Ep.2 10:07–10:41, 27:35–27:40.
+
+### D41 — Strategy v1 in the bot (Owner: "Build strategy v1", 2026-12-16; built by Agent)
+
+`src/strategy.py` is now strategy v1 (`SD-Zones v1.0`); the 1.0-baseline
+rules are gone from the bot. **`OBSERVE_ONLY` stays `true`**: nothing trades
+until the owner sets `OBSERVE_ONLY=false`.
+
+- **One copy of the rules.** The bot runs the scan's own code
+  (`scripts/zone_rules.py`, `zone_scan.scan_pair_tf`, `trend_check`,
+  `price_plan`) on its live closed bars: 60 days of M15/M5 (the scan's
+  warm-up), ~4.5 months of H1, ~1 year of H4. A rule change shows up in the
+  scan, the calibration review and the bot alike.
+- **Each closed M1 bar, per pair:** candidates = zones that passed Z1–Z8 and
+  that no closed bar has touched yet (zones rebuilt when an M5 bar closes).
+  Checked now: S4/S7/S8/Z6 on the last closed H4/H1 bars, S9, stop and
+  target (sections 5–6) with the current spread, ≥ 1.5R and ≥ 4× spread,
+  stop within 0.5% of the balance at 0.01 lot, near edge on the right side
+  of the market. The nearest passing zone becomes a BUY/SELL LIMIT at its
+  near edge, stop and target attached; the pipeline's news and risk gates
+  and `orders.py` then apply as before (D38).
+- **Agent choices (live, published in `strategy.params`):** trend and S9
+  are checked when the order is placed, and `orders.py` cancels it if
+  H4/H1 stop agreeing (wired now: `trend_of`); the 4× rule uses the spread
+  alone (commission is not known live; D37's measured all-in cost is not yet
+  available); several candidates on one pair → the nearest; a zone gets one
+  order at most, recorded in `logs/accounts/<login>/zones_used.json`
+  (Z9), filled or cancelled.
+- **Pipeline:** a placed limit marks its zone used; a setup blocked
+  minute after minute is written to `trade_log.csv` and the activity feed
+  once per outcome/reason, not every minute.
+- **ECN guard unchanged:** 1.0-baseline still can never trade on ECN; v1 can
+  (D34). Exit rules published as in the contract (D30).
+- Dry run 2026-12-16 ~09:45 UTC, read-only on 67322577: USDCAD BUY LIMIT
+  1.44245 (M5 zone 1.44208–1.44245, stop 4.7 p, target 38.3 p at an
+  opposing imbalance, 8.1R); EURUSD and GBPUSD blocked by S7 (H1
+  ranging), USDJPY by S8. ~0.7 s per pair when zones rebuild.
+- **Not done before trading (D33's own list):** costs are not measured
+  (D37); the calibration review judged the rules before D40; minimum zone
+  height (#13/#15) and the #06 target are still open. The owner decides
+  whether to set `OBSERVE_ONLY=false` before or after these.

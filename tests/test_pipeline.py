@@ -74,6 +74,7 @@ def pipe(mt5, monkeypatch, tmp_path):
     monkeypatch.setattr(activity, "ACTIVITY_PATH", tmp_path / "activity.jsonl")
     rows, sent = [], []
     monkeypatch.setattr(graph, "Strategy", FakeStrategy)
+    monkeypatch.setattr(graph, "_last_outcome", {})
     monkeypatch.setattr(graph, "log_evaluation", lambda *a, **k: None)
     monkeypatch.setattr(graph, "log_signal", rows.append)
     FakeStrategy.signal = SIGNAL
@@ -221,3 +222,48 @@ def test_manual_trades_do_not_start_a_cooldown(pipe, mt5):
     t = servertime.to_server_epoch(datetime.now(timezone.utc) - timedelta(minutes=5))
     mt5.history_deals_get = lambda *a, **k: (SimpleNamespace(symbol="EURUSD", magic=0, entry=0, time=t),)
     assert run(pipe)["executed"]
+
+
+# ── Strategy v1: a zone gets one order; a blocked zone is recorded once ──
+def test_placed_limit_marks_its_zone_used(pipe, monkeypatch):
+    import strategy
+    used = []
+    monkeypatch.setattr(strategy, "mark_zone_used", used.append)
+    FakeStrategy.signal = {**SIGNAL, "entry_price": 1.09950, "order_type": "limit",
+                           "zone": {"timeframe": "M5", "near": 1.09950, "far": 1.09850, "id": "EURUSD-M5-z1"}}
+
+    class Book:
+        def add(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(graph, "place_limit", lambda symbol, signal, comment="": {
+        "ok": True, "ticket": 81, "price": 1.0995, "lot": 0.01, "digits": 5, "error": None})
+    graph.run_pipeline("EURUSD", {}, {}, news_filter=FakeNews(), guardrails=FakeGuards(), orders=Book())
+    assert used == ["EURUSD-M5-z1"]
+
+
+def test_failed_limit_leaves_its_zone_unused(pipe, monkeypatch):
+    import strategy
+    used = []
+    monkeypatch.setattr(strategy, "mark_zone_used", used.append)
+    FakeStrategy.signal = {**SIGNAL, "order_type": "limit",
+                           "zone": {"timeframe": "M5", "near": 1.1, "far": 1.099, "id": "EURUSD-M5-z2"}}
+    monkeypatch.setattr(graph, "place_limit", lambda symbol, signal, comment="": {
+        "ok": False, "ticket": 0, "price": None, "lot": None, "error": "rejected"})
+
+    class Book:
+        def add(self, *a, **k):
+            raise AssertionError("not placed")
+
+    graph.run_pipeline("EURUSD", {}, {}, news_filter=FakeNews(), guardrails=FakeGuards(), orders=Book())
+    assert used == []
+
+
+def test_same_blocked_setup_is_recorded_once_until_the_reason_changes(pipe):
+    news = FakeNews(BLACKOUT, "USD CPI in 20 min")
+    run(pipe, news=news)
+    run(pipe, news=news)
+    assert len(pipe.rows) == 1 and len(pipe.alerts.pushed) == 1
+    run(pipe, news=FakeNews(BLACKOUT, "USD NFP in 20 min"))
+    assert len(pipe.rows) == 2 and len(pipe.alerts.pushed) == 2
+

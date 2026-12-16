@@ -401,6 +401,7 @@ def test_baseline_on_ecn_refused_before_registering(bot, monkeypatch, tmp_path):
     import version
     monkeypatch.setattr(version, "VERSIONS_PATH", tmp_path / "versions.json")
     monkeypatch.setattr(bot_module, "OBSERVE_ONLY", False)
+    monkeypatch.setattr(bot_module, "STRATEGY_VERSION", "1.0-baseline")
     with pytest.raises(bot_module.BaselineOnEcnRefused):
         bot._register_version(make_account(server="RoboForex-ECN"))
     assert not (tmp_path / "versions.json").exists()

@@ -91,6 +91,7 @@ from news_filter import NewsFilter  # noqa: E402
 from pair_stats import PairBook  # noqa: E402
 from safety import LiveAccountError, account_mode, account_type, entry_refusal, require_demo  # noqa: E402
 from strategy import STRATEGY_VERSION, Strategy  # noqa: E402
+import strategy as strategy_module  # noqa: E402
 from trade_logger import list_open_fills, log_event, update_row, update_trade_outcome  # noqa: E402
 
 BOT_VERSION = "Brave v4.0"
@@ -224,6 +225,7 @@ class BraveBot:
         self.guardrails  = Guardrails(STRATEGY_TAG, day_start=day_start_from_mt5)
         self.ledger      = Ledger()
         self.orders      = orders_module.OrderBook(mt5, closed_close=_last_closed_close,
+                                                  trend_of=strategy_module.trend_of,
                                                   on_fill=self._on_limit_fill)
         self.exits       = exits.ExitManager(mt5, close_position, self.news_filter.next_event_time,
                                              MAGIC_NUMBER)
@@ -1038,7 +1040,7 @@ class BraveBot:
 
     def run(self) -> None:
         log.info("=" * 60)
-        log.info(f"{BOT_VERSION} | {Strategy.NAME} {Strategy.VERSION} | M15+M5 analysis, M1 execution")
+        log.info(f"{BOT_VERSION} | {Strategy.NAME} {Strategy.VERSION} | zones M15+M5, trend H4+H1, limit entries")
         log.info(f"Universe: {len(self.universe)} pairs | "
                  f"active: {sum(self.pairs.is_active(s) for s in self.universe)}")
         lim = self.guardrails.limits

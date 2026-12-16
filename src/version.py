@@ -21,7 +21,7 @@ from pathlib import Path
 
 import exits
 import sessions
-from config import LOG_DIR, MAX_OPEN_TOTAL, RISK_PER_TRADE_PCT
+from config import LOG_DIR, MAX_OPEN_TOTAL, MIN_TP_SPREAD_RATIO, RISK_PER_TRADE_PCT
 from guardrails import Limits, limits_dict
 from strategy import Strategy
 
@@ -33,8 +33,9 @@ class FingerprintMismatch(RuntimeError):
 
 
 def exit_rules() -> dict:
-    return {"stop": "set by the strategy, attached to the order",
-            "target": "set by the strategy, attached to the order",
+    return {"stop": "zone far edge + max(1 pip, spread), beyond any unfilled imbalance",
+            "target": "nearer of swing or opposing imbalance, >= 1.5R", "min_rr": 1.5,
+            "min_tp_spread_ratio": MIN_TP_SPREAD_RATIO,
             "session_close_uk": sessions.SESSION_CLOSE.strftime("%H:%M"),
             "news_exit_min": exits.NEWS_EXIT_MIN}
 

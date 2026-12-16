@@ -47,6 +47,7 @@ from trade_executor import MAGIC_NUMBER
 from guardrails import spread_check
 from news_filter import CALENDAR_DOWN, CLEAR
 from safety import account_mode, is_demo
+import strategy as strategy_module
 from strategy import STRATEGY_NAME, STRATEGY_VERSION, Strategy
 from trade_executor import ExecutionError, place_limit, place_order, validate_signal
 from trade_logger import log_evaluation, log_signal
@@ -214,6 +215,9 @@ def node_execute(state: BraveState) -> BraveState:
         else:
             result = place_limit(symbol, signal, comment=f"Brave {signal.get('signal_id', '')}")
             if result["ok"]:
+                zid = (signal.get("zone") or {}).get("id")
+                if zid:
+                    strategy_module.mark_zone_used(zid)   # Z9: one order per zone, ever
                 book.add(result["ticket"], symbol,
                          {**signal, "spread_pips": state.get("spread_pips"),
                           "spread_pips_at_send": result.get("spread_pips_at_send"),
@@ -291,12 +295,32 @@ def run_pipeline(symbol: str, config: dict, firebase: dict,
 
     # One trade_log row per signal that left DETECT. Shadow signals on
     # disabled pairs stop at DETECT and live only in the evaluation log.
-    if result.get("signal"):
+    # A zone stays a setup minute after minute while it is blocked: record it
+    # again only when the outcome or the reason changes.
+    if result.get("signal") and _is_new_outcome(result):
         _log_signal_row(result)
         if _outcome_label(result) in ("NEWS_BLOCKED", "RISK_FAIL"):
             _push_blocked(result)
 
     return result
+
+
+_last_outcome: dict[str, tuple[str, str]] = {}
+
+
+def _is_new_outcome(state: BraveState) -> bool:
+    """False if this signal was already recorded with the same outcome and reason."""
+    signal = state.get("signal") or {}
+    sid = signal.get("signal_id")
+    if not sid:
+        return True
+    outcome = _outcome_label(state)
+    reason = state.get("news_reason") if outcome == "NEWS_BLOCKED" else state.get("risk_reason") or ""
+    key = (outcome, reason or "")
+    if _last_outcome.get(sid) == key:
+        return False
+    _last_outcome[sid] = key
+    return True
 
 
 def _push_blocked(state: BraveState) -> None:

@@ -135,8 +135,18 @@ def test_observe_only_refuses_at_the_last_gate(mt5, market, monkeypatch):
     assert market == [], "order_send must not be called"
 
 
-def test_baseline_refused_on_ecn_at_the_last_gate(mt5, market):
+def test_baseline_refused_on_ecn_at_the_last_gate(mt5, market, monkeypatch):
+    import strategy
+    monkeypatch.setattr(strategy, "STRATEGY_VERSION", "1.0-baseline")
     mt5.account_info = lambda: make_account(mode=0, server="RoboForex-ECN")
     result = trade_executor.place_order("EURUSD", SIGNAL, {})
     assert result["ok"] is False and "ECN" in result["error"]
     assert market == []
+
+
+def test_strategy_v1_may_trade_on_ecn(mt5, market):
+    """The ECN guard is for 1.0-baseline only: strategy v1 is what the ECN demo is for (D34)."""
+    mt5.account_info = lambda: make_account(mode=0, server="RoboForex-ECN")
+    result = trade_executor.place_order("EURUSD", SIGNAL, {})
+    assert result["ok"] is True
+

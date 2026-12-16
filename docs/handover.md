@@ -2,6 +2,12 @@
 
 ## Current state (2026-12-14) — read before the older notes below
 
+**2026-12-16: strategy v1 is in the bot (D41).** `src/strategy.py` runs
+the scan's rule code live (M15/M5 zones, H4/H1 trend, limit at the near
+edge). `OBSERVE_ONLY` is still true: the owner flips it in `.env` to trade
+on the ECN demo. Dry run found a USDCAD setup; see D41 for what is still
+open before trading (costs, calibration after D40, zone height).
+
 **2026-12-16: Z8 changed (D40).** Calibration round 2 pointed at Z8; the
 owner checked JeaFx Ep.2/3/4 transcripts and approved the narrowed rule:
 lookback = current leg on the zone timeframe (C1 = 2: last swing if the trend
@@ -77,7 +83,7 @@ Open items, in order:
 5. ✅ App on Firebase (D39). Install the versionCode 5 preview build on the
    phone and sign in with the Firebase user the bot writes under; try STOP
    and START once while the bot runs.
-6. Strategy v1 (D33, step 12), then `OBSERVE_ONLY=false`.
+6. ✅ Strategy v1 built (D41). Owner: set `OBSERVE_ONLY=false` when ready.
 7. ✅ PF without best ≥ 1.0 decided and in the verdict (D39).
 8. **Live-approval file: build before any live account** (D39). No live
    trading until it exists.
