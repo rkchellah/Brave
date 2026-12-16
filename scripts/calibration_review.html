@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Brave zone calibration review</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#f6f6f4; --card:#fff; --text:#1f2123; --muted:#6b6f72; --line:#e4e5e6;
+          --green:#2e7d4f; --red:#c4511f; --amber:#9a6700; --blue:#1565c0; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:12px 20px; background:var(--card);
+           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:2; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  .muted { color:var(--muted); }
+  .spacer { flex:1; }
+  .progress { width:180px; height:6px; background:var(--line); border-radius:3px; overflow:hidden; }
+  .progress > div { height:100%; background:var(--blue); }
+  main { max-width:1440px; margin:0 auto; padding:16px 20px 40px; display:grid;
+         grid-template-columns: minmax(0, 1fr) 420px; gap:20px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .chart img { width:100%; height:auto; display:block; border-radius:6px; }
+  .title { display:flex; flex-wrap:wrap; align-items:baseline; gap:10px; margin-bottom:10px; }
+  .title b { font-size:18px; }
+  .verdict { font-weight:600; padding:2px 10px; border-radius:999px; font-size:13px; }
+  .verdict.accepted { background:#e5f3ea; color:var(--green); }
+  .verdict.rejected { background:#fbeae3; color:var(--red); }
+  .decided { margin:6px 0 0; }
+  ol.steps { list-style:none; padding:0; margin:12px 0 0; }
+  ol.steps li { padding:9px 0; border-top:1px solid var(--line); display:grid; grid-template-columns:92px 1fr; gap:10px; }
+  .res { font-weight:600; font-size:13px; }
+  .res.passed { color:var(--green); } .res.failed { color:var(--red); } .res.notreached { color:var(--muted); font-weight:400; }
+  .rule { font-weight:600; }
+  .why { color:var(--red); margin-top:2px; }
+  .agent { font-size:13px; color:var(--muted); margin-top:4px; }
+  .agent a { color:var(--blue); cursor:help; text-decoration:underline dotted; }
+  .answer { display:flex; gap:8px; margin:4px 0 12px; }
+  .answer button { flex:1; padding:12px 8px; font-size:15px; border-radius:8px; border:1px solid var(--line);
+                   background:#fafafa; cursor:pointer; }
+  .answer button kbd { font-size:12px; color:var(--muted); margin-left:6px; }
+  .answer button.on[data-a="yes"] { background:var(--green); color:#fff; border-color:var(--green); }
+  .answer button.on[data-a="no"] { background:var(--red); color:#fff; border-color:var(--red); }
+  .answer button.on[data-a="unsure"] { background:var(--amber); color:#fff; border-color:var(--amber); }
+  .answer button.on kbd { color:#fff; }
+  .answer button:disabled { cursor:default; }
+  .answer button:disabled:not(.on) { opacity:.45; }
+  .match { font-weight:600; margin:2px 0 10px; font-size:14px; }
+  .match.yes { color:var(--green); } .match.no { color:var(--red); } .match.unsure { color:var(--amber); }
+  .blind { color:var(--muted); font-size:14px; }
+  textarea { width:100%; min-height:90px; font:inherit; padding:10px; border:1px solid var(--line); border-radius:8px; resize:vertical; }
+  .nav { display:flex; gap:8px; margin-top:12px; }
+  .nav button { padding:10px 16px; border-radius:8px; border:1px solid var(--line); background:#fafafa; cursor:pointer; font-size:14px; }
+  .nav .next { flex:1; background:#2b2d30; color:#fff; border-color:#2b2d30; }
+  .save { font-size:13px; margin-top:10px; }
+  .save.err { color:var(--red); }
+  details { margin-top:14px; font-size:13px; }
+  details ol { padding-left:22px; }
+  .help { font-size:13px; color:var(--muted); margin-top:12px; }
+  kbd { font-family:ui-monospace, Consolas, monospace; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Zone calibration review</h1>
+  <span class="muted" id="pos"></span>
+  <div class="progress"><div id="bar"></div></div>
+  <span class="muted" id="done"></span>
+  <span class="spacer"></span>
+  <button id="download" class="hidden">Download CSV</button>
+</header>
+<main>
+  <section>
+    <div class="card chart">
+      <div class="title">
+        <b id="name"></b><span class="muted" id="sub"></span>
+      </div>
+      <img id="img" alt="zone chart">
+      <p class="muted" style="font-size:13px;margin:8px 0 0">The chart ends just before the first-touch bar (the entry). Nothing after the entry is shown.</p>
+    </div>
+    <div class="card blind" id="hidden" style="margin-top:16px">
+      Blind mode: the rules' verdict, the deciding rule and the rule list show here after you make your call.
+    </div>
+    <div class="card hidden" id="reveal" style="margin-top:16px">
+      <span class="verdict" id="verdict"></span>
+      <div class="decided" id="decided"></div>
+      <div class="muted" id="plan" style="font-size:13px;margin-top:4px"></div>
+      <ol class="steps" id="steps"></ol>
+    </div>
+  </section>
+  <aside>
+    <div class="card" style="position:sticky; top:76px">
+      <div style="font-weight:600;margin-bottom:6px">Would JeaFx take this zone?</div>
+      <div class="answer">
+        <button data-a="yes">Yes<kbd>Y</kbd></button>
+        <button data-a="no">No<kbd>N</kbd></button>
+        <button data-a="unsure">Unsure<kbd>U</kbd></button>
+      </div>
+      <div class="muted" id="lockmsg" style="font-size:13px;margin:-4px 0 10px">Your call is final for this chart: it is made before you see the rules.</div>
+      <div id="after" class="hidden">
+        <div class="match" id="match"></div>
+        <textarea id="note" placeholder="Which rule do you think is wrong, and why? (optional) Esc leaves the box so the keys work again."></textarea>
+      </div>
+      <div class="nav">
+        <button id="back">‹ Back</button>
+        <button id="next" class="next">Next ›</button>
+      </div>
+      <div class="save muted" id="save"></div>
+      <div class="help">Keys: <kbd>Y</kbd> yes, <kbd>N</kbd> no, <kbd>U</kbd> unsure, <kbd>→</kbd> next, <kbd>←</kbd>/<kbd>B</kbd> back, <kbd>T</kbd> note (after your call).</div>
+      <details><summary>All AGENT choices</summary><ol id="agentList"></ol></details>
+      <details><summary>About these charts</summary><div id="about"></div></details>
+    </div>
+  </aside>
+</main>
+<script>
+const DATA = /*__DATA__*/null;
+const items = DATA.items;
+const served = location.protocol.startsWith('http');
+const KEY = 'brave-calibration-review-blind-' + DATA.made_uk;
+let answers = {};          // chart -> {my_call, note}
+const rulesVerdict = (it) => it.verdict === 'accepted' ? 'yes' : 'no';
+const matchOf = (call, rules) => !call ? '' : call === 'unsure' ? 'unsure' : call === rules ? 'yes' : 'no';
+let i = 0;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function rows() {
+  return items.filter((it) => answers[it.chart]?.my_call)
+    .map((it) => {
+      const call = answers[it.chart].my_call, rules = rulesVerdict(it);
+      return { chart: it.chart.replace('review/', ''), pair: it.pair, timeframe: it.timeframe,
+               accepted_rejected: it.verdict, decided_by: it.decided_by,
+               my_call: call, rules_verdict: rules, match: matchOf(call, rules),
+               note: answers[it.chart].note || '' };
+    });
+}
+
+let saveTimer = null;
+function save(now) {
+  localStorage.setItem(KEY, JSON.stringify(answers));
+  if (!served) { $('save').textContent = 'Saved in this browser only. Use "Download CSV", or open the page with the serve command to save to review_answers.csv.'; return; }
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    try {
+      const r = await fetch('/answers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rows()) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.status);
+      $('save').className = 'save muted';
+      $('save').textContent = `Saved ${j.saved} answer${j.saved === 1 ? '' : 's'} to review_answers.csv at ${new Date().toLocaleTimeString()}`;
+    } catch (e) {
+      $('save').className = 'save err';
+      $('save').textContent = 'NOT saved to the CSV (' + e.message + '). Is the serve command still running? Answers are kept in this browser.';
+    }
+  }, now ? 0 : 500);
+}
+
+function show() {
+  const it = items[i];
+  const a = answers[it.chart] || {};
+  $('pos').textContent = `Chart ${i + 1} of ${items.length}`;
+  const n = items.filter((x) => answers[x.chart]?.my_call).length;
+  $('done').textContent = `${n} answered`;
+  $('bar').style.width = `${100 * n / items.length}%`;
+  $('name').textContent = `${it.pair} ${it.timeframe} · ${it.direction} zone`;
+  $('sub').textContent = `${it.zone_time_uk} UK · height ${it.height_pips} pips`;
+  $('img').src = it.chart;
+  const call = a.my_call || '';
+  $('hidden').classList.toggle('hidden', !!call);
+  $('reveal').classList.toggle('hidden', !call);
+  $('after').classList.toggle('hidden', !call);
+  $('lockmsg').classList.toggle('hidden', !!call);
+  document.querySelectorAll('.answer button').forEach((b) => {
+    b.classList.toggle('on', b.dataset.a === call);
+    b.disabled = !!call;
+  });
+  const m = matchOf(call, rulesVerdict(it));
+  $('match').className = 'match ' + m;
+  $('match').textContent = !call ? '' : m === 'unsure' ? 'You were unsure.'
+    : `You said ${call}; the rules say ${rulesVerdict(it)}: ${m === 'yes' ? 'match' : 'MISMATCH'}.`;
+  if (!call) {                       // nothing about the verdict is in the page before the call
+    $('verdict').textContent = ''; $('decided').innerHTML = ''; $('plan').textContent = ''; $('steps').innerHTML = '';
+    $('note').value = '';
+    $('back').disabled = i === 0;
+    $('next').textContent = i === items.length - 1 ? 'Last chart' : 'Next ›';
+    return;
+  }
+  $('verdict').className = 'verdict ' + it.verdict;
+  $('verdict').textContent = it.verdict === 'accepted' ? 'Accepted by the rules' : 'Rejected by the rules';
+  $('decided').innerHTML = it.verdict === 'accepted'
+    ? 'Every rule passed: this would have been a qualifying setup.'
+    : `Decided by: <b>${esc(it.decided_by)}</b>`;
+  $('plan').textContent = it.plan;
+  $('steps').innerHTML = it.steps.map((s) => {
+    const cls = s.result.replace(' ', '');
+    const agent = s.agent.map((k) => `<a title="${esc(DATA.agent_choices[k - 1])}">#${k}</a>`).join(', ');
+    return `<li><span class="res ${cls}">${s.result === 'not reached' ? 'not reached' : s.result.toUpperCase()}</span>
+      <div><span class="rule">${esc(s.rules)}</span> · ${esc(s.title)}
+      <div class="muted" style="font-size:13px">${esc(s.words)}</div>
+      ${s.why ? `<div class="why">${esc(s.why)}</div>` : ''}
+      <div class="agent">Depends on AGENT choice ${agent}: ${s.agent.map((k) => esc(DATA.agent_choices[k - 1])).join(' ')}</div></div></li>`;
+  }).join('');
+  $('note').value = a.note || '';
+  $('back').disabled = i === 0;
+  $('next').textContent = i === items.length - 1 ? 'Last chart' : 'Next ›';
+}
+
+function setCall(v) {
+  const c = items[i].chart;
+  if (answers[c]?.my_call) return;   // blind: the call is made once, before the reveal
+  answers[c] = { ...(answers[c] || {}), my_call: v };
+  save(true);
+  show();
+}
+const go = (d) => { i = Math.max(0, Math.min(items.length - 1, i + d)); show(); window.scrollTo(0, 0); };
+
+document.querySelectorAll('.answer button').forEach((b) => b.addEventListener('click', () => setCall(b.dataset.a)));
+$('next').addEventListener('click', () => go(1));
+$('back').addEventListener('click', () => go(-1));
+$('note').addEventListener('input', (e) => {
+  const c = items[i].chart;
+  answers[c] = { ...(answers[c] || {}), note: e.target.value };
+  save(false);
+});
+$('note').addEventListener('keydown', (e) => { if (e.key === 'Escape') e.target.blur(); });
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'TEXTAREA' || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'y') setCall('yes');
+  else if (k === 'n') setCall('no');
+  else if (k === 'u') setCall('unsure');
+  else if (k === 'arrowright') go(1);
+  else if (k === 'arrowleft' || k === 'b') go(-1);
+  else if (k === 't') { if (!answers[items[i].chart]?.my_call) return; e.preventDefault(); $('note').focus(); }
+  else return;
+  e.preventDefault();
+});
+
+$('download').addEventListener('click', () => {
+  const cols = ['chart', 'pair', 'timeframe', 'accepted_rejected', 'decided_by', 'my_call', 'rules_verdict', 'match', 'note'];
+  const q = (v) => /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  const csv = [cols.join(','), ...rows().map((r) => cols.map((c) => q(String(r[c]))).join(','))].join('\r\n') + '\r\n';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'review_answers.csv';
+  a.click();
+});
+
+$('agentList').innerHTML = DATA.agent_choices.map((c) => `<li>${esc(c)}</li>`).join('');
+$('about').innerHTML = `<p>Made ${esc(DATA.made_uk)} UK from ${esc(DATA.account)}, window ${esc(DATA.window_uk)} UK.</p>
+  <p>Costs: ${esc(DATA.costs)}</p>
+  <p>Blind mode: make your call from the chart alone; the rules' verdict shows only after it.</p>
+  <p>40 zones, fixed seed ${DATA.seed}: 20 accepted (every rule passed) and 20 rejected (at least 8 by Z8), spread over the four pairs and M15/M5, in mixed order.</p>`;
+
+async function start() {
+  try { answers = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { answers = {}; }
+  if (served) {
+    try {
+      const saved = await (await fetch('/answers')).json();
+      for (const r of saved) {
+        const it = items.find((x) => x.chart === 'review/' + r.chart);
+        if (it && r.my_call) answers[it.chart] = { my_call: r.my_call, note: r.note };
+      }
+      $('save').textContent = saved.length ? `Loaded ${saved.length} saved answers from review_answers.csv` : 'Answers save to review_answers.csv as you go.';
+    } catch (e) {
+      $('save').className = 'save err';
+      $('save').textContent = 'Could not read review_answers.csv: ' + e.message;
+    }
+  } else {
+    $('download').classList.remove('hidden');
+    $('save').textContent = 'Opened as a file: answers stay in this browser. Use "Download CSV", or run the serve command to save to review_answers.csv directly.';
+  }
+  const first = items.findIndex((x) => !answers[x.chart]?.my_call);
+  i = first < 0 ? 0 : first;
+  show();
+}
+start();
+</script>
+</body>
+</html>

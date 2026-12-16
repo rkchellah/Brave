@@ -114,8 +114,25 @@ stop and Friday rule are gone; build step 7 and step 12 below follow D30/D33.
   40 chart PNGs). Run: `.venv\Scripts\python.exe scripts\zone_scan.py`.
 - `requirements-dev.txt` gains matplotlib and tzdata (tzdata will also be
   needed by the bot once session hours are in `src/`).
-- Waiting on the owner: review the report and the 40 charts (agree/disagree),
-  and the AGENT choices listed in the report header.
+- Calibration review (2026-12-14): `scripts/calibration_review.py` picks 40
+  zones (20 accepted, 20 rejected, 8 by Z8, spread over the 4 pairs and
+  M15/M5), draws them ending before the entry bar, and writes
+  `logs/calibration/review.html` + `review/`. Serve with
+  `.venv\Scripts\python.exe scripts\calibration_review.py serve`; answers
+  save to `logs/calibration/review_answers.csv`. Verified end to end in
+  headless Chrome (keys, notes, save/reload); 25 tests in
+  `tests/test_calibration_review.py`.
+- Calibration review is blind (2026-12-16, owner's request): each chart first
+  shows only the image and asks "Would JeaFx take this zone?" (Y/N/U). The
+  call is final; then the verdict, deciding rule and rule list appear, with a
+  note box for the rule the owner thinks is wrong. CSV columns: chart, pair,
+  timeframe, accepted_rejected, decided_by, my_call, rules_verdict (yes =
+  accepted), match (yes/no, unsure when my_call is unsure), note. The old
+  `answer` column is gone; an old-format CSV is renamed, not overwritten, on
+  serve. `calibration_review.py page` rewrites review.html without MT5.
+  Verified in headless Chrome on a copy; 35 tests.
+- Waiting on the owner: the 40 charts in blind mode, and the AGENT choices
+  listed in the report header.
 
 **Rulebook:** the owner's `brave-plan.md` in Google Drive (Brain 🧠/projects).
 Where it conflicts with the 2026-12-06 notes below, the plan wins (see D14–D29).
