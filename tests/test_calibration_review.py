@@ -10,6 +10,19 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import calibration_review as cr  # noqa: E402
 
+REAL_OUT = cr.OUT
+
+
+@pytest.fixture(autouse=True)
+def temp_out(tmp_path, monkeypatch):
+    """Every test writes to a temp folder, never to the real logs/calibration."""
+    out = tmp_path / "calibration"
+    out.mkdir()
+    monkeypatch.setattr(cr, "OUT", out)
+    monkeypatch.setattr(cr, "ANSWERS", out / "review_answers.csv")
+    yield out
+    assert cr.OUT != REAL_OUT
+
 REASONS = [
     "QUALIFYING setup", "Z5 impulse ended without a body close beyond structure",
     "Z5 no structural level before the zone", "Z5 no break yet (end of data)",
@@ -85,9 +98,9 @@ def test_chart_ends_before_the_entry_bar():
     assert end == 540 and all(b <= 540 for a, b in sp)
     far = {"zone": zone, "valid_at": 510, "touch": 900}
     sp, _ = cr.spans(far, 2000)
-    assert len(sp) == 2 and sp[-1][1] == 900 and sp[0][1] < sp[1][0]
+    assert sp == [(460, 590), (840, 900)]
     untouched = {"zone": zone, "valid_at": None, "touch": None}
-    assert cr.spans(untouched, 2000) == ([(460, 530)], None)
+    assert cr.spans(untouched, 2000) == ([(460, 563)], None)
 
 
 def test_rejected_chart_also_stops_where_price_comes_back_to_the_entry():
@@ -101,14 +114,86 @@ def test_rejected_chart_also_stops_where_price_comes_back_to_the_entry():
     assert end == 515 and sp == [(460, 515)]
 
 
-def test_far_z8_trap_gets_its_own_panel():
+def test_layout_ignores_rule_results():
+    """Same zone, same return bar: same panels, whatever the trap, the break or the verdict."""
     zone = SimpleNamespace(candle=500, last=503, first=502, direction=1, near=1.10, far=1.09)
-    rec = {"zone": zone, "valid_at": 510, "touch": None, "trap": SimpleNamespace(i=100)}
-    sp, _ = cr.spans(rec, 2000)
-    assert sp[0] == (85, 125) and sp[1][0] == 460
-    rec["trap"] = SimpleNamespace(i=400)   # close enough: one panel, widened
-    sp, _ = cr.spans(rec, 2000)
-    assert sp[0][0] == 390 and len(sp) == 1
+    base = {"zone": zone, "valid_at": 510, "touch": 900, "trap": None, "reason": "QUALIFYING setup"}
+    z8 = dict(base, trap=SimpleNamespace(i=100), reason="Z8 trap: unfilled imbalance behind the zone")
+    assert cr.spans(base, 2000) == cr.spans(z8, 2000)
+
+
+def _gap(i, d, lo, hi, fill):
+    return cr.zr.Gap(i, d, lo, hi, fill)
+
+
+def test_chart_gaps_every_unfilled_imbalance_both_directions():
+    zone = SimpleNamespace(candle=500, last=503, first=502, direction=1, near=1.10, far=1.09)
+    gaps = [_gap(300, 1, 1.08, 1.085, 2000),    # behind the zone (a Z8 trap): shown like any other
+            _gap(480, -1, 1.12, 1.13, 2000),    # opposite direction: shown
+            _gap(502, 1, 1.095, 1.10, 2000),    # the zone's own: drawn separately
+            _gap(400, 1, 1.05, 1.06, 450),      # filled before the chart starts
+            _gap(200, 1, 1.04, 1.05, 2000),     # before the lookback
+            _gap(539, 1, 1.11, 1.12, 2000)]     # formed by the close of 540: the bar not drawn
+    got = cr.chart_gaps(zone, gaps, since=250, sp=[(460, 540)])
+    assert [g.i for g in got] == [300, 480]
+
+
+def _bars(n=900, seed=3):
+    rng = np.random.default_rng(seed)
+    close = 1.1 + np.cumsum(rng.normal(0, 0.0004, n))
+    open_ = np.r_[close[0], close[:-1]]
+    high = np.maximum(open_, close) + rng.uniform(0, 0.0004, n)
+    low = np.minimum(open_, close) - rng.uniform(0, 0.0004, n)
+    time = 1_750_000_000 + 900 * np.arange(n)
+    return {"open": open_, "high": high, "low": low, "close": close, "time": time}
+
+
+def test_chart_png_is_the_same_for_accepted_and_rejected(tmp_path):
+    """Only the zone and the bars reach the image: a Z8 rejection and a qualifying setup draw alike."""
+    z = _bars()
+    gaps = cr.zr.find_gaps(z["high"], z["low"])
+    zst = cr.zr.structure(z["high"], z["low"], z["close"], cr.zr.atr(z["high"], z["low"], z["close"]))
+    spec = {"pip": 0.0001, "spread_pips": 0.2, "allin_pips": 0.2, "pip_value_lot": 10.0}
+    h1_time = z["time"][::4]
+    h1_protected = np.full(len(h1_time), 50)
+    zone = next(zn for zn in cr.zr.find_zones(z["high"], z["low"], gaps)
+                if zn.candle > 300 and cr.zr.first_touch(zn, z["high"], z["low"], zn.last + 1)[0])
+    touch = cr.zr.first_touch(zone, z["high"], z["low"], zone.last + 1)[0]
+    common = {"symbol": "EURUSD", "tf": "M15", "zone": zone, "dir": "demand" if zone.direction == 1 else "supply",
+              "time": int(z["time"][zone.candle]), "height_pips": zone.height / 0.0001, "valid_at": None}
+    accepted = dict(common, reason="QUALIFYING setup", touch=touch, trap=None,
+                    plans={"ECN": {"stop": 0.0, "target": 9.9, "target_kind": "swing"}})
+    rejected = dict(common, reason="Z8 trap: unfilled imbalance behind the zone", touch=None,
+                    trap=gaps[0], plans={})
+    pngs = []
+    for k, rec in enumerate((accepted, rejected)):
+        ctx = cr.chart_context(rec, z, spec, h1_time, h1_protected, zst)
+        assert ctx["end"] == touch and ctx["plan"] is not None
+        cr.draw(rec, z, spec, tmp_path / f"{k}.png", ctx)
+        pngs.append((tmp_path / f"{k}.png").read_bytes())
+    assert pngs[0] == pngs[1]
+
+
+def test_server_saves_answers_in_its_own_folder(temp_out):
+    """The serve path (page -> POST /answers -> CSV) writes where OUT points, not to logs/calibration."""
+    import json as _json
+    import threading
+    import urllib.request
+    (temp_out / "review.html").write_text("<!DOCTYPE html>", encoding="utf-8")
+    srv = cr.ThreadingHTTPServer(("127.0.0.1", 0), cr.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        row = {"chart": "01_x.png", "accepted_rejected": "rejected", "my_call": "yes"}
+        req = urllib.request.Request(url + "/answers", data=_json.dumps([row]).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        assert _json.loads(urllib.request.urlopen(req).read())["saved"] == 1
+        assert urllib.request.urlopen(url + "/review.html").read() == b"<!DOCTYPE html>"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    rows = cr.read_answers()
+    assert (temp_out / "review_answers.csv").exists() and rows[0]["match"] == "no"
 
 
 def test_answers_csv_round_trip(tmp_path):

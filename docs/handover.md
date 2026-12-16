@@ -131,6 +131,16 @@ stop and Friday rule are gone; build step 7 and step 12 below follow D30/D33.
   `answer` column is gone; an old-format CSV is renamed, not overwritten, on
   serve. `calibration_review.py page` rewrites review.html without MT5.
   Verified in headless Chrome on a copy; 35 tests.
+- Charts made verdict-blind (2026-12-16): the old PNGs gave the verdict away
+  (purple "Z8 trap" band and panel, "first touch" vs "price back" end label,
+  stop/target and "Z5 break" lines only on zones that got that far). All 40
+  redrawn with `redraw` (same end time 2026-12-14 13:48 UK, picks and rule
+  results checked identical): every unfilled imbalance since the H1 protected
+  level in one grey style, y-axis capped the same way on every chart with an
+  "N more ... (off chart)" count, stop/target on every chart (equal to the
+  scan's where it priced one), one legend below. Tests use a temp folder
+  (autouse fixture; `serve`/`page --out DIR` for checks on a copy); 38 tests.
+  The owner's first 17 blind answers (charts 01-17) were made on the old PNGs.
 - Waiting on the owner: the 40 charts in blind mode, and the AGENT choices
   listed in the report header.
 

@@ -4,6 +4,7 @@ calibration_review.py: 40 zone charts for the owner's calibration review (2026-1
     .venv\\Scripts\\python.exe scripts\\calibration_review.py build --account 67322577 --assumed-cost 0.2
     .venv\\Scripts\\python.exe scripts\\calibration_review.py serve
     .venv\\Scripts\\python.exe scripts\\calibration_review.py page   (rewrite review.html only)
+    .venv\\Scripts\\python.exe scripts\\calibration_review.py redraw --account 67322577 --assumed-cost 0.2
 
 build: runs the zone scan (scripts/zone_scan.py rules, READ-ONLY, demo only),
 picks 40 zones with a fixed seed and writes logs/calibration/:
@@ -15,9 +16,17 @@ Picks: 20 accepted (passed every rule, a qualifying setup) and 20 rejected,
 at least 8 of them by Z8, spread over the 4 pairs and M15/M5. Rejections are
 also spread over the rules that decided them.
 
-Charts never show the result: every chart ends BEFORE the first-touch bar
-(the entry), so no bar after the entry is drawn. Rejected zones that were
-never touched end 25 bars after formation.
+Charts never show the result: every chart ends BEFORE the bar where price
+first comes back to the near edge (the entry), so no bar after it is drawn.
+Charts never show the verdict either (2026-12-16): every chart is drawn the
+same way from the zone and the bars alone - one panel or two by time to the
+return, every unfilled imbalance since the H1 protected level in one neutral
+grey (the Z8 trap is not marked), stop and target as priced on the last
+drawn bar, no Z5 break line, no rule wording. test_chart_png_is_the_same_
+for_accepted_and_rejected checks it.
+
+redraw: draws the same 40 again with the first build's end time; stops
+without changing anything if the picks or rule results differ.
 
 Blind mode (2026-12-16): each chart first shows only the image and asks
 "Would JeaFx take this zone?" (Y yes / N no / U unsure). The call is final;
@@ -58,6 +67,13 @@ from zone_rules import UP  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "logs" / "calibration"
 ANSWERS = OUT / "review_answers.csv"
+
+
+def set_out(path: Path) -> None:
+    """Point the page, charts and answers at another folder (checks and tests use a copy)."""
+    global OUT, ANSWERS
+    OUT = Path(path)
+    ANSWERS = OUT / "review_answers.csv"
 ANSWER_COLUMNS = ["chart", "pair", "timeframe", "accepted_rejected", "decided_by",
                   "my_call", "rules_verdict", "match", "note"]
 CALLS = ("yes", "no", "unsure")
@@ -209,82 +225,143 @@ def select(all_recs: list, seed: int = SEED) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Charts: end before the entry bar, so the result is never visible
+# Charts. Blind: every chart is drawn from the zone and the bars alone, the
+# same way whatever the rules decided. Nothing a rule computed is drawn (no
+# Z8 trap, no Z5 break, no "first touch"), and every chart ends before the
+# bar where price first comes back to the near edge, so no outcome shows.
 # ---------------------------------------------------------------------------
+
+LEFT_BARS = 40          # bars before the zone candle
+SPLIT_AFTER = 150       # return later than this many bars after the zone candle: two panels
+LEFT_PANEL_AFTER = 90   # first panel: zone candle + this many bars
+RIGHT_PANEL_BARS = 60   # second panel: this many bars up to the return
+UNTOUCHED_BARS = 60     # price never came back: bars after the zone's last imbalance candle
+Y_SLACK = 0.5           # y-axis: core price range +/- this share of it; imbalances beyond are counted
+
 
 def spans(rec, n, high=None, low=None) -> tuple[list[tuple[int, int]], int | None]:
     """
-    Bar ranges to draw. Nothing at or after the bar where price first comes
-    back to the near edge (the entry, or where it would have been) is drawn,
-    so no chart shows how a trade went, or would have gone. A Z8 trap far
-    before the zone gets a panel of its own.
+    Bar ranges to draw and the bar where price first comes back to the near
+    edge (the entry, or where it would have been). Nothing at or after that
+    bar is drawn. The layout depends only on the zone and that bar, never
+    on a rule result.
     """
     zone = rec["zone"]
-    form_end = max(zone.last + 2, rec["valid_at"] or 0)
     touch = rec["touch"]
     if touch is None and high is not None:
         start = max(zone.last + 1, (rec["valid_at"] or 0) + 1)
         touch, _ = zr.first_touch(zone, high, low, start)
+    left = max(0, zone.candle - LEFT_BARS)
     if touch is None:
-        out = [(max(0, zone.candle - 40), min(n, form_end + 25, zone.candle + 400))]
-    elif touch - form_end > 120:
-        out = [(max(0, zone.candle - 40), form_end + 30), (max(form_end + 31, touch - 60), touch)]
-    else:
-        out = [(max(0, zone.candle - 40), touch)]
-    trap = rec.get("trap")
-    if trap is not None and trap.i < out[0][0]:
-        if out[0][0] - trap.i <= 150:
-            out[0] = (max(0, trap.i - 10), out[0][1])
-        else:
-            out.insert(0, (max(0, trap.i - 15), trap.i + 25))
-    return out, touch
+        return [(left, min(n, zone.last + UNTOUCHED_BARS))], None
+    if touch - zone.candle > SPLIT_AFTER:
+        cut = zone.candle + LEFT_PANEL_AFTER
+        return [(left, cut), (max(cut + 1, touch - RIGHT_PANEL_BARS), touch)], touch
+    return [(left, touch)], touch
 
 
-def z5_level(rec, z, zst_cache: dict) -> float | None:
-    """The 'last structural high/low' Z5 measures the break against (as scan_pair_tf)."""
-    key = cell(rec)
-    if key not in zst_cache:
-        hi, lo, cl = z["high"], z["low"], z["close"]
-        zst_cache[key] = zr.structure(hi, lo, cl, zr.atr(hi, lo, cl))
-    zst, zone = zst_cache[key], rec["zone"]
-    v = (zst.last_high if zone.direction == UP else zst.last_low)[zone.candle]
-    return None if v is None or (isinstance(v, float) and np.isnan(v)) else float(v)
+def lookback_start(rec, z, h1_time, h1_protected_idx) -> int:
+    """
+    First bar whose imbalances are drawn: the H1 protected level when the
+    zone candle closed (the Z8 rule's own lookback, the same for every chart),
+    or the chart's left edge if that is earlier.
+    """
+    tm = z["time"]
+    decided = int(tm[rec["zone"].candle]) + zs.TF_SECONDS[rec["tf"]]
+    i1 = zs.htf_index(h1_time, zs.TF_SECONDS["H1"], decided)
+    left = max(0, rec["zone"].candle - LEFT_BARS)
+    if i1 < 0 or h1_protected_idx[i1] < 0:
+        return left
+    return min(left, int(np.searchsorted(tm, h1_time[h1_protected_idx[i1]], side="left")))
 
 
-def draw(rec, z, spec, path: Path, level: float | None = None) -> None:
+def chart_gaps(zone, gaps, since: int, sp: list[tuple[int, int]]) -> list:
+    """
+    Every imbalance, either direction, formed since `since` and still unfilled
+    on some drawn bar; the zone's own imbalance candles are drawn separately.
+    """
+    out = []
+    for g in gaps:
+        if zone.first <= g.i <= zone.last or g.i < since:
+            continue
+        born = g.i + 1                      # formed by the close of candle i+1
+        if any(max(a, born) < min(b, g.fill) for a, b in sp):
+            out.append(g)
+    return out
+
+
+def chart_plan(rec, z, gaps, zst, spec, end: int | None) -> dict | None:
+    """Stop and target as the order would be priced on the last drawn bar (as the scan does)."""
+    if end is None:
+        return None
+    zone, k = rec["zone"], end - 1
+    swing = zst.last_high[k] if zone.direction == UP else zst.last_low[k]
+    return zs.price_plan(zone, zs.LiveGaps(gaps).at(k), k, swing, spec)
+
+
+def chart_context(rec, z, spec, h1_time, h1_protected_idx, zst) -> dict:
+    """Everything a chart draws besides the bars: computed the same way for every zone."""
+    sp, end = spans(rec, len(z["close"]), z["high"], z["low"])
+    gaps = zr.find_gaps(z["high"], z["low"])
+    zone = rec["zone"]
+    level = (zst.last_high if zone.direction == UP else zst.last_low)[zone.candle]
+    level = None if level is None or (isinstance(level, float) and np.isnan(level)) else float(level)
+    return {"spans": sp, "end": end, "level": level,
+            "gaps": chart_gaps(zone, gaps, lookback_start(rec, z, h1_time, h1_protected_idx), sp),
+            "plan": chart_plan(rec, z, gaps, zst, spec, end)}
+
+
+GAP_STYLE = {"color": "#78909c", "alpha": 0.30, "linewidth": 0}
+
+
+def draw(rec, z, spec, path: Path, ctx: dict) -> None:
+    """Uses only the zone, the bars and ctx: never rec's reason, trap, valid_at, touch or plans."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    sp, touch = spans(rec, len(z["close"]), z["high"], z["low"])
+    sp = ctx["spans"]
     fig, axes = plt.subplots(1, len(sp), figsize=(14, 6.5), dpi=100,
                              gridspec_kw={"width_ratios": [b - a for a, b in sp]})
     axes = np.atleast_1d(axes)
     for ax, (a, b) in zip(axes, sp):
-        panel(ax, rec, z, spec, a, b, touch)
-        if level is not None:
-            ax.hlines(level, max(a, rec["zone"].candle) - 0.5, b + 0.5, colors="#455a64", linestyles="-",
-                      linewidth=0.9, alpha=0.8, label="Z5 structure level")
+        panel(ax, rec["zone"], z, spec, a, b, ctx)
     fig.suptitle(f"{rec['symbol']} {rec['tf']} {rec['dir']} zone  {zs.uk(rec['time'])} UK   "
                  f"height {rec['height_pips']:.1f} pips", fontsize=11, x=0.01, ha="left")
-    axes[-1].legend(loc="upper right", fontsize=8)
-    fig.tight_layout()
-    fig.savefig(path)
+    handles = {}
+    for ax in axes:                         # one legend for the whole figure
+        for h, lab in zip(*ax.get_legend_handles_labels()):
+            handles.setdefault(lab, h)
+    fig.legend(handles.values(), handles.keys(), loc="lower center", ncol=len(handles), fontsize=8,
+               frameon=False)
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig.savefig(path, metadata={"Software": None})
     plt.close(fig)
 
 
-def panel(ax, rec, z, spec, a, b, touch=None):
-    """zone_scan._panel without anything at or after the bar where price returns to the entry."""
+def panel(ax, zone, z, spec, a, b, ctx):
     from matplotlib.patches import Rectangle
 
-    zone = rec["zone"]
     hi, lo, op, cl, tm = z["high"], z["low"], z["open"], z["close"], z["time"]
+    end, plan, level = ctx["end"], ctx["plan"], ctx["level"]
     xs = np.arange(a, b)
     for k in xs:
         col = "#2e7d32" if cl[k] >= op[k] else "#c62828"
         ax.vlines(k, lo[k], hi[k], color=col, linewidth=0.8)
         ax.add_patch(Rectangle((k - 0.35, min(op[k], cl[k])), 0.7, max(abs(cl[k] - op[k]), spec["pip"] * 0.05),
                                color=col, linewidth=0))
+    core = [lo[a:b].min(), hi[a:b].max()]
+
+    # Every unfilled imbalance in one neutral style, from the bar it formed until filled.
+    labelled = False
+    for g in ctx["gaps"]:
+        x0, x1 = max(a, g.i) - 0.5, min(b, g.fill) - 0.5
+        if x1 <= x0:
+            continue
+        ax.add_patch(Rectangle((x0, g.lo), x1 - x0, g.hi - g.lo, **GAP_STYLE,
+                               label=None if labelled else "unfilled imbalance"))
+        labelled = True
+
     zcol = "#1565c0" if zone.direction == UP else "#ef6c00"
     x0, x1 = max(a, zone.candle) - 0.5, b + 0.5
     if x1 > x0:
@@ -292,34 +369,47 @@ def panel(ax, rec, z, spec, a, b, touch=None):
                                linewidth=0))
         ax.hlines([zone.near], x0, x1, colors=zcol, linewidth=1.2, label="near edge (entry)")
         ax.hlines([zone.far], x0, x1, colors=zcol, linewidth=0.6, linestyles=":", label="far edge")
+        core += [zone.near, zone.far]
     for k in range(zone.first, zone.last + 1):
         if a <= k < b:
             g_lo, g_hi = (hi[k - 1], lo[k + 1]) if zone.direction == UP else (hi[k + 1], lo[k - 1])
             ax.add_patch(Rectangle((k - 0.5, g_lo), 1, g_hi - g_lo, color="#fdd835", alpha=0.6, linewidth=0,
-                                   label="imbalance" if k == zone.first else None))
-    if rec["trap"] is not None and a <= rec["trap"].i < b:
-        g = rec["trap"]
-        ax.add_patch(Rectangle((g.i - 0.5, g.lo), min(b, (rec["valid_at"] or g.i) + 1) - g.i + 0.5, g.hi - g.lo,
-                               color="#8e24aa", alpha=0.45, linewidth=0, label="Z8 trap imbalance"))
-        ax.annotate("Z8 trap", (g.i, g.hi), xytext=(0, 8), textcoords="offset points", fontsize=8,
-                    color="#8e24aa", ha="center")
-    plan = rec["plans"].get("ECN")
-    if touch is not None and b == touch:
-        if plan and rec["touch"] is not None:
+                                   label="zone imbalance"))
+    if level is not None:
+        ax.hlines(level, max(a, zone.candle) - 0.5, b + 0.5, colors="#455a64", linestyles="-",
+                  linewidth=0.9, alpha=0.8, label="structure level before the zone")
+    if end is not None and b == end:
+        if plan:
             ax.hlines(plan["stop"], b - 8, b + 0.5, colors="#b71c1c", linestyles="--", linewidth=1, label="stop")
+            core.append(plan["stop"])
             if plan["target"] is not None:
                 ax.hlines(plan["target"], b - 8, b + 0.5, colors="#1b5e20", linestyles="--", linewidth=1,
-                          label=f"target ({plan['target_kind']})")
+                          label="target")
+                core.append(plan["target"])
         ax.axvline(b - 0.5, color="#000", linestyle="-.", linewidth=1,
-                   label="first touch (chart ends)" if rec["touch"] is not None
-                   else "price back at the near edge (chart ends)")
-    if rec["valid_at"] is not None and a <= rec["valid_at"] < b:
-        ax.axvline(rec["valid_at"], color="#555", linestyle=":", linewidth=1, label="Z5 break (valid)")
+                   label="price back at the near edge (chart ends)")
+
+    # Same y-axis rule on every chart; imbalances beyond it are counted, not hidden silently.
+    c_lo, c_hi = min(core), max(core)
+    pad = (c_hi - c_lo) * Y_SLACK
+    y_lo, y_hi = c_lo - pad, c_hi + pad
+    shown = [g for g in ctx["gaps"] if max(a, g.i) < min(b, g.fill)]
+    below = sum(g.hi < y_lo for g in shown)
+    above = sum(g.lo > y_hi for g in shown)
+    v_lo = min([c_lo] + [g.lo for g in shown if g.hi >= y_lo])
+    v_hi = max([c_hi] + [g.hi for g in shown if g.lo <= y_hi])
+    m = (v_hi - v_lo) * 0.03
+    ax.set_ylim(max(y_lo, v_lo - m), min(y_hi, v_hi + m))
+    for n, where, y in ((below, "below", 0.01), (above, "above", 0.99)):
+        if n:
+            ax.text(0.01, y, f"{n} more unfilled imbalance{'s' if n > 1 else ''} {where} (off chart)",
+                    transform=ax.transAxes, fontsize=8, color="#546e7a", va="bottom" if y < 0.5 else "top")
     step = max(1, (b - a) // 8)
     ax.set_xticks(xs[::step])
     ax.set_xticklabels([zs.uk(tm[k])[5:] for k in xs[::step]], rotation=30, fontsize=8)
     ax.set_xlim(a - 1, b + 1)
     ax.grid(alpha=0.2)
+
 
 
 def item(rec, k: int, png: str) -> dict:
@@ -339,14 +429,14 @@ def item(rec, k: int, png: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# build
+# build / redraw
 # ---------------------------------------------------------------------------
 
-def build(args) -> None:
+def scan(args, end: datetime):
+    """Read-only zone scan over the `args.months` before `end` (UTC)."""
     pairs = list(zs.BASELINE.pairs)
     costs, cost_label = zs.load_costs(args.account, args.assumed_cost, pairs)
     mt5, info = zs.connect(args.account)
-    end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     window_start_dt = end - timedelta(days=round(args.months * 30.44))
     fetch_start = window_start_dt - timedelta(days=zs.WARMUP_DAYS)
     cache, specs = {}, {}
@@ -363,24 +453,88 @@ def build(args) -> None:
     finally:
         mt5.shutdown()   # read-only; nothing was sent
     _, _, all_recs, data = zs.run_scan(zs.BASELINE, cache, specs, int(window_start_dt.timestamp()))
-    picks = select(all_recs)
+    meta = {"made_uk": zs.uk(end.timestamp()), "end_utc": int(end.timestamp()),
+            "account": f"{info.server} {info.login} (DEMO)",
+            "window_uk": f"{zs.uk(window_start_dt.timestamp())} to {zs.uk(end.timestamp())}",
+            "costs": cost_label, "seed": SEED, "agent_choices": zs.AGENT_CHOICES}
+    return select(all_recs), data, cache, specs, meta
 
-    review_dir = OUT / "review"
+
+def png_name(k: int, rec) -> str:
+    return f"review/{k:02d}_{rec['symbol']}_{rec['tf']}_{zs.uk(rec['time']).replace('-', '').replace(' ', '-').replace(':', '')}.png"
+
+
+def draw_all(picks, data, cache, specs, out: Path) -> list:
+    review_dir = out / "review"
     review_dir.mkdir(parents=True, exist_ok=True)
     for old in review_dir.glob("*.png"):
         old.unlink()
     items, zst_cache = [], {}
     for k, rec in enumerate(picks, 1):
-        png = f"review/{k:02d}_{rec['symbol']}_{rec['tf']}_{zs.uk(rec['time']).replace('-', '').replace(' ', '-').replace(':', '')}.png"
-        draw(rec, data[cell(rec)], specs[rec["symbol"]], OUT / png, z5_level(rec, data[cell(rec)], zst_cache))
+        z, key = data[cell(rec)], cell(rec)
+        if key not in zst_cache:
+            zst_cache[key] = zr.structure(z["high"], z["low"], z["close"], zr.atr(z["high"], z["low"], z["close"]))
+        c = cache[rec["symbol"]]
+        ctx = chart_context(rec, z, specs[rec["symbol"]], c["bars"]["H1"]["time"], c["h1"].protected_idx,
+                            zst_cache[key])
+        check_plan(rec, ctx)
+        png = png_name(k, rec)
+        draw(rec, z, specs[rec["symbol"]], out / png, ctx)
         items.append(item(rec, k, png))
-    meta = {"made_uk": zs.uk(end.timestamp()), "account": f"{info.server} {info.login} (DEMO)",
-            "window_uk": f"{zs.uk(window_start_dt.timestamp())} to {zs.uk(end.timestamp())}",
-            "costs": cost_label, "seed": SEED,
-            "agent_choices": zs.AGENT_CHOICES, "items": items}
+    return items
+
+
+def check_plan(rec, ctx) -> None:
+    """Where the scan priced an order, the chart's stop and target must be the scan's."""
+    plan = rec["plans"].get("ECN")
+    if plan and rec["touch"] is not None:
+        if ctx["end"] != rec["touch"] or ctx["plan"]["stop"] != plan["stop"] or ctx["plan"]["target"] != plan["target"]:
+            raise RuntimeError(f"chart stop/target differ from the scan for {rec['symbol']} {rec['tf']} {rec['time']}")
+
+
+def build(args) -> None:
+    end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    picks, data, cache, specs, meta = scan(args, end)
+    meta["items"] = draw_all(picks, data, cache, specs, OUT)
+    (OUT / "review_items.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    write_page(meta)
+    summary(meta["items"])
+
+
+def redraw(args) -> None:
+    """Draw the same 40 again: re-scan with the first build's end time and check every pick matches."""
+    old = json.loads((OUT / "review_items.json").read_text(encoding="utf-8"))
+    if "end_utc" in old:
+        end = datetime.fromtimestamp(old["end_utc"], timezone.utc)
+    else:   # first build stored only the UK minute; it ended on a whole minute
+        end = datetime.strptime(old["made_uk"], "%Y-%m-%d %H:%M").replace(tzinfo=zr.LONDON).astimezone(timezone.utc)
+    picks, data, cache, specs, meta = scan(args, end)
+    if meta["costs"] != old["costs"] or meta["window_uk"] != old["window_uk"]:
+        sys.exit("Costs or window differ from the first build: give the same --account/--assumed-cost/--months")
+    if [png_name(k, r) for k, r in enumerate(picks, 1)] != [it["chart"] for it in old["items"]]:
+        sys.exit("The re-scan picked different zones (broker history changed?): nothing redrawn")
+    staging = Path(tempfile.mkdtemp(prefix="redraw_", dir=str(OUT)))
+    try:
+        items = draw_all(picks, data, cache, specs, staging)
+        if items != old["items"]:
+            sys.exit("Verdicts or rule results differ from the first build: nothing redrawn")
+        review_dir = OUT / "review"
+        for f in review_dir.glob("*.png"):
+            f.unlink()
+        for f in (staging / "review").glob("*.png"):
+            f.replace(review_dir / f.name)
+    finally:
+        for f in staging.rglob("*"):
+            if f.is_file():
+                f.unlink()
+        for d in sorted(staging.rglob("*"), reverse=True):
+            d.rmdir()
+        staging.rmdir()
+    meta["items"] = items
     (OUT / "review_items.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     write_page(meta)
     summary(items)
+
 
 
 def summary(items: list) -> None:
@@ -401,7 +555,8 @@ def write_page(meta: dict) -> None:
 # serve: page + answers CSV, on this PC only
 # ---------------------------------------------------------------------------
 
-def read_answers(path: Path = ANSWERS) -> list[dict]:
+def read_answers(path: Path | None = None) -> list[dict]:
+    path = path or ANSWERS
     try:
         with open(path, newline="", encoding="utf-8") as f:
             return list(csv.DictReader(f))
@@ -428,8 +583,9 @@ def answer_row(r: dict) -> dict:
     return out
 
 
-def set_aside_old_answers(path: Path = ANSWERS) -> Path | None:
+def set_aside_old_answers(path: Path | None = None) -> Path | None:
     """An answers CSV from before blind mode (no my_call column) is renamed, never overwritten."""
+    path = path or ANSWERS
     if not path.exists():
         return None
     with open(path, newline="", encoding="utf-8") as f:
@@ -441,8 +597,9 @@ def set_aside_old_answers(path: Path = ANSWERS) -> Path | None:
     return old
 
 
-def write_answers(rows: list[dict], path: Path = ANSWERS) -> None:
-    """All answers, one row per chart, written atomically."""
+def write_answers(rows: list[dict], path: Path | None = None) -> None:
+    """All answers, one row per chart, written atomically (to ANSWERS as it is at call time)."""
+    path = path or ANSWERS
     clean = [answer_row(r) for r in rows if r.get("chart")]
     clean.sort(key=lambda r: r["chart"])
     fd, tmp = tempfile.mkstemp(prefix="answers_", suffix=".csv", dir=str(path.parent))
@@ -515,10 +672,21 @@ def main() -> None:
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-browser", action="store_true")
-    sub.add_parser("page")
+    r = sub.add_parser("redraw", help="draw the same 40 charts again (same end time, checked)")
+    r.add_argument("--account", type=int, required=True)
+    r.add_argument("--months", type=int, default=6)
+    r.add_argument("--assumed-cost", type=float, default=None)
+    p = sub.add_parser("page")
+    for q in (s, p):
+        q.add_argument("--out", type=Path, default=None,
+                       help="folder with review.html etc. (default logs/calibration); use a copy for checks")
     args = ap.parse_args()
+    if getattr(args, "out", None):
+        set_out(args.out)
     if args.cmd == "build":
         build(args)
+    elif args.cmd == "redraw":
+        redraw(args)
     elif args.cmd == "serve":
         serve(args)
     else:
