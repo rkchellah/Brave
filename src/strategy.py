@@ -42,6 +42,7 @@ Contract (pipeline.py depends on this):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -153,6 +154,15 @@ def mark_zone_used(zone_id: str, path: Path | None = None) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(sorted(used), f, indent=1)
         Path(tmp).replace(path)
+
+
+def signal_id_for(zid: str) -> str:
+    """
+    12 hex characters, stable per zone. The order comment is "Brave <signal_id>"
+    and MT5 rejects a long comment (the full zone id gave 'Invalid "comment"
+    argument', 2026-12-16), so the zone id travels in signal["zone"]["id"].
+    """
+    return hashlib.sha1(zid.encode("utf-8")).hexdigest()[:12]
 
 
 def zone_id(symbol: str, tf: str, candle_utc: int, direction: int) -> str:
@@ -356,13 +366,14 @@ class Strategy:
             self.last_evaluation["stage"] = "zone_blocked"
             return None
 
-        self.last_evaluation.update({"stage": "signal", "signal_id": zid})
+        sid = signal_id_for(zid)
+        self.last_evaluation.update({"stage": "signal", "signal_id": sid})
         log.info(f"[{symbol}] {STRATEGY_NAME} {direction} limit — {tf} zone {zone.far:.5f}-{zone.near:.5f}, "
                  f"SL {plan['stop']:.5f} TP {plan['target']:.5f} ({plan['target_kind']}), "
                  f"{f['stop_pips']}p stop, RR {f['rr']}, spread {f['spread_pips']}")
         return {
             "symbol":            symbol,
-            "signal_id":         zid,
+            "signal_id":         sid,
             "direction":         direction,
             "strategy_name":     STRATEGY_NAME,
             "strategy_version":  STRATEGY_VERSION,

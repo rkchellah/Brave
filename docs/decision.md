@@ -638,3 +638,8 @@ until the owner sets `OBSERVE_ONLY=false`.
   (D37); the calibration review judged the rules before D40; minimum zone
   height (#13/#15) and the #06 target are still open. The owner decides
   whether to set `OBSERVE_ONLY=false` before or after these.
+- Fix (first live START, 2026-12-16 11:56 SAST): MT5 rejected the USDCAD
+  limit with `Invalid "comment" argument`: the comment "Brave <zone id>" was
+  31 characters. The signal id is now 12 hex characters derived from the
+  zone id (comment "Brave <12 hex>", as before v1); the zone id stays in
+  `signal.zone.id`. No order was placed before the fix.

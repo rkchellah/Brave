@@ -122,7 +122,10 @@ def test_nearest_passing_zone_becomes_a_limit_at_its_near_edge(live):
     assert sig["order_type"] == "limit" and sig["direction"] == "BUY"
     assert sig["entry_price"] == live.near.near
     assert sig["zone"]["timeframe"] == "M15" and sig["zone"]["far"] == live.near.far
-    assert sig["signal_id"] == sig["zone"]["id"] == strategy.zone_id("EURUSD", "M15", 1_797_000_900, UP)
+    assert sig["zone"]["id"] == strategy.zone_id("EURUSD", "M15", 1_797_000_900, UP)
+    # MT5 rejected "Brave <zone id>" (31 chars) as the order comment: the signal id is short
+    assert sig["signal_id"] == strategy.signal_id_for(sig["zone"]["id"])
+    assert len(f"Brave {sig['signal_id']}") <= 18
     assert sig["zone"]["id"].startswith("EURUSD-M15-") and sig["zone"]["id"].endswith("-D")
     assert s.last_evaluation["features"]["candidates"] == 2   # the Z8-rejected zone is no candidate
 
