@@ -178,6 +178,7 @@ def test_server_saves_answers_in_its_own_folder(temp_out):
     """The serve path (page -> POST /answers -> CSV) writes where OUT points, not to logs/calibration."""
     import json as _json
     import threading
+    import urllib.error
     import urllib.request
     (temp_out / "review.html").write_text("<!DOCTYPE html>", encoding="utf-8")
     srv = cr.ThreadingHTTPServer(("127.0.0.1", 0), cr.Handler)
@@ -185,10 +186,20 @@ def test_server_saves_answers_in_its_own_folder(temp_out):
     try:
         url = f"http://127.0.0.1:{srv.server_address[1]}"
         row = {"chart": "01_x.png", "accepted_rejected": "rejected", "my_call": "yes"}
-        req = urllib.request.Request(url + "/answers", data=_json.dumps([row]).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
-        assert _json.loads(urllib.request.urlopen(req).read())["saved"] == 1
-        assert urllib.request.urlopen(url + "/review.html").read() == b"<!DOCTYPE html>"
+
+        def post(body):
+            req = urllib.request.Request(url + "/answers", data=_json.dumps(body).encode(), method="POST",
+                                         headers={"Content-Type": "application/json"})
+            try:
+                return urllib.request.urlopen(req).status
+            except urllib.error.HTTPError as e:
+                return e.code
+        assert post([row]) == 409                              # a page from round 1: refused
+        assert post({"round": 1, "rows": [row]}) == 409
+        assert not (temp_out / "review_answers.csv").exists()
+        assert post({"round": cr.ROUND, "rows": [row]}) == 200
+        page = urllib.request.urlopen(url + "/review.html")
+        assert page.read() == b"<!DOCTYPE html>" and page.headers["Cache-Control"] == "no-store"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -247,3 +258,47 @@ def test_page_has_no_verdict_before_the_call():
     assert 'class="card hidden" id="reveal"' in html
     assert "Would JeaFx take this zone?" in html
     assert "'my_call', 'rules_verdict', 'match'" in html
+
+
+def _row(n, verdict, call, rule, note=""):
+    return {"chart": f"{n:02d}_EURUSD_M5_x.png", "pair": "EURUSD", "timeframe": "M5",
+            "accepted_rejected": verdict, "decided_by": rule, "my_call": call, "note": note}
+
+
+def test_compare_old_and_new_calls(temp_out):
+    z8 = "Z8 trap: unfilled imbalance behind the zone"
+    old = [_row(1, "rejected", "no", z8), _row(2, "rejected", "unsure", z8),
+           _row(3, "accepted", "yes", "all rules passed"), _row(4, "accepted", "yes", "all rules passed"),
+           _row(18, "accepted", "no", "all rules passed")]          # outside 01-17: ignored
+    new = [_row(1, "rejected", "yes", z8, "Z8 too strict"), _row(2, "rejected", "unsure", z8),
+           _row(3, "accepted", "no", "all rules passed"), _row(18, "accepted", "yes", "all rules passed")]
+    cr.write_answers(old, temp_out / cr.OLD_ANSWERS_NAME)
+    cr.write_answers(new)
+    c = cr.compare_calls(cr.read_answers(temp_out / cr.OLD_ANSWERS_NAME), cr.read_answers(), range(1, 18))
+    assert c["changed"] == 2 and len(c["rows"]) == 3 and c["missing"] == ["04_EURUSD_M5_x.png"]
+    assert c["by_rule"] == {z8: (1, 2), "all rules passed": (1, 1)}
+    assert (c["old_matches"], c["new_matches"]) == (2, 0)
+    text = cr.compare(1, 17).read_text(encoding="utf-8")
+    assert "Changed: **2 of 3**" in text and "Not yet answered again (1):** 04" in text
+    assert "Z8 too strict" in text and "| 18 |" not in text
+    every = cr.compare().read_text(encoding="utf-8")           # default: every chart in the old file
+    assert "Changed: **3 of 4**" in every and "| 18 |" in every and "(5 charts, 01-18)" in every
+
+
+def test_page_chart_urls_carry_the_file_hash(temp_out):
+    (temp_out / "review").mkdir()
+    (temp_out / "review" / "01_a.png").write_bytes(b"one")
+    (temp_out / "review" / "02_b.png").write_bytes(b"two")
+    cr.write_page({"made_uk": "x", "items": [{"chart": "review/01_a.png"}, {"chart": "review/02_b.png"}]})
+    html = (temp_out / "review.html").read_text(encoding="utf-8")
+    import hashlib
+    for b in (b"one", b"two"):
+        assert hashlib.sha256(b).hexdigest()[:16] in html
+    assert "it.chart + '?v=' + encodeURIComponent(it.v" in html
+
+
+def test_page_starts_at_18_and_ignores_round_1_browser_calls():
+    html = (Path(cr.__file__).parent / "calibration_review.html").read_text(encoding="utf-8")
+    assert "const START_AT = 18;" in html and "const ROUND = 2;" in html
+    assert "brave-calibration-review-round${ROUND}-" in html
+    assert "body: JSON.stringify({ round: ROUND, rows: rows() })" in html

@@ -140,7 +140,16 @@ stop and Friday rule are gone; build step 7 and step 12 below follow D30/D33.
   "N more ... (off chart)" count, stop/target on every chart (equal to the
   scan's where it priced one), one legend below. Tests use a temp folder
   (autouse fixture; `serve`/`page --out DIR` for checks on a copy); 38 tests.
-  The owner's first 17 blind answers (charts 01-17) were made on the old PNGs.
+  Round 1 (all 40 calls) was made partly on the old PNGs, partly on the new
+  ones, possibly with cached old images: no per-chart record of which.
+- Calibration review round 2 (2026-12-16, owner's choice): round 1 calls kept
+  as `logs/calibration/review_answers_old_unblind.csv` (renamed, unchanged);
+  all 40 charts reset (new browser-storage key, ROUND = 2; the server refuses
+  saves from a round-1 page with 409). Order: 18-40, then 01-17. Chart URLs
+  carry a hash of each PNG; the server sends no-store. After round 2:
+  `calibration_review.py compare` writes `logs/calibration/rerun_compare.md`
+  (old vs new call per chart, changes by deciding rule, agreement with the
+  rules). Waiting on the owner: round 2, then the compare report.
 - Waiting on the owner: the 40 charts in blind mode, and the AGENT choices
   listed in the report header.
 

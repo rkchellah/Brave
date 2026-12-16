@@ -4,6 +4,7 @@ calibration_review.py: 40 zone charts for the owner's calibration review (2026-1
     .venv\\Scripts\\python.exe scripts\\calibration_review.py build --account 67322577 --assumed-cost 0.2
     .venv\\Scripts\\python.exe scripts\\calibration_review.py serve
     .venv\\Scripts\\python.exe scripts\\calibration_review.py page   (rewrite review.html only)
+    .venv\\Scripts\\python.exe scripts\\calibration_review.py compare   (round 1 vs round 2 calls, every chart in the old file)
     .venv\\Scripts\\python.exe scripts\\calibration_review.py redraw --account 67322577 --assumed-cost 0.2
 
 build: runs the zone scan (scripts/zone_scan.py rules, READ-ONLY, demo only),
@@ -77,6 +78,11 @@ def set_out(path: Path) -> None:
 ANSWER_COLUMNS = ["chart", "pair", "timeframe", "accepted_rejected", "decided_by",
                   "my_call", "rules_verdict", "match", "note"]
 CALLS = ("yes", "no", "unsure")
+# Round 2 (2026-12-16): the page posts {"round": 2, "rows": [...]}; a page from an
+# earlier round (posting a bare list) is refused, so it cannot bring old calls back.
+ROUND = 2
+OLD_ANSWERS_NAME = "review_answers_old_unblind.csv"   # round 1 calls, made on the old charts
+COMPARE_NAME = "rerun_compare.md"
 SEED = 1214
 N_ACCEPTED, N_REJECTED, MIN_Z8 = 20, 20, 8
 
@@ -545,7 +551,14 @@ def summary(items: list) -> None:
     print("rejected by:", dict(Counter(i["decided_by"] for i in items if i["verdict"] == "rejected")))
 
 
+def chart_hash(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.exists() else "missing"
+
+
 def write_page(meta: dict) -> None:
+    # Each chart URL carries a hash of its file, so a browser can never show a cached older drawing.
+    meta = dict(meta, items=[dict(it, v=chart_hash(OUT / it["chart"])) for it in meta["items"]])
     template = (Path(__file__).resolve().parent / "calibration_review.html").read_text(encoding="utf-8")
     data = json.dumps(meta).replace("</", "<\\/")
     (OUT / "review.html").write_text(template.replace("/*__DATA__*/null", data), encoding="utf-8")
@@ -597,6 +610,78 @@ def set_aside_old_answers(path: Path | None = None) -> Path | None:
     return old
 
 
+def chart_no(chart: str) -> int:
+    return int(chart.split("_")[0])
+
+
+def compare_calls(old: list[dict], new: list[dict], charts: range) -> dict:
+    """Round 1 (old charts) against round 2 (blind charts) for the redone charts."""
+    old_by = {r["chart"]: r for r in old if chart_no(r["chart"]) in charts}
+    new_by = {r["chart"]: r for r in new}
+    rows, missing = [], []
+    for chart in sorted(old_by):
+        o, n = old_by[chart], new_by.get(chart)
+        if not n or not n.get("my_call"):
+            missing.append(chart)
+            continue
+        rules = "yes" if o["accepted_rejected"] == "accepted" else "no"
+        rows.append({"chart": chart, "pair": o["pair"], "timeframe": o["timeframe"],
+                     "rules_verdict": rules, "decided_by": o["decided_by"],
+                     "old_call": o["my_call"], "new_call": n["my_call"],
+                     "changed": o["my_call"] != n["my_call"],
+                     "old_match": match(o["my_call"], rules), "new_match": match(n["my_call"], rules),
+                     "old_note": o.get("note", ""), "new_note": n.get("note", "")})
+    by_rule: dict[str, list] = defaultdict(list)
+    for r in rows:
+        by_rule[r["decided_by"]].append(r)
+    return {"rows": rows, "missing": missing, "changed": sum(r["changed"] for r in rows),
+            "by_rule": {k: (sum(r["changed"] for r in v), len(v)) for k, v in sorted(by_rule.items())},
+            "old_matches": sum(r["old_match"] == "yes" for r in rows),
+            "new_matches": sum(r["new_match"] == "yes" for r in rows)}
+
+
+def compare_report(c: dict, charts: range) -> str:
+    n = len(c["rows"])
+    done = sorted(r["chart"].split("_")[0] for r in c["rows"]) + sorted(m.split("_")[0] for m in c["missing"])
+    span = f"{min(done)}-{max(done)}" if done else "none"
+    out = [f"# Calibration review: old vs blind calls ({len(done)} charts, {span})", "",
+           f"Old calls: `{OLD_ANSWERS_NAME}` (charts that showed the Z8 trap, stop/target and"
+           " end-line wording only for some verdicts). New calls: `review_answers.csv`, made on the"
+           " redrawn verdict-blind charts. Note: the verdicts of these charts were seen after the old"
+           " calls, so the new calls are not fully blind either.", ""]
+    if c["missing"]:
+        out += [f"**Not yet answered again ({len(c['missing'])}):** "
+                + ", ".join(m.split("_")[0] for m in c["missing"]), ""]
+    if not n:
+        return "\n".join(out + ["Nothing to compare yet.", ""])
+    out += [f"- Changed: **{c['changed']} of {n}**",
+            f"- Agreed with the rules (yes/no only, unsure never counts): old {c['old_matches']} of {n},"
+            f" new {c['new_matches']} of {n}", "",
+            "## Changes by the rule that decided the chart", "",
+            "| Decided by | Changed | Charts |", "|---|---|---|"]
+    out += [f"| {k} | {ch} | {tot} |" for k, (ch, tot) in c["by_rule"].items()]
+    out += ["", "## Every chart", "",
+            "| Chart | Pair | Rules | Decided by | Old | New | Changed | Old note | New note |",
+            "|---|---|---|---|---|---|---|---|---|"]
+    cell_ = lambda t: str(t).replace("|", "/").replace("\n", " ")
+    for r in c["rows"]:
+        out.append(f"| {r['chart'].split('_')[0]} | {r['pair']} {r['timeframe']} | {r['rules_verdict']} | "
+                   f"{cell_(r['decided_by'])} | {r['old_call']} | {r['new_call']} | "
+                   f"{'**yes**' if r['changed'] else 'no'} | {cell_(r['old_note'])} | {cell_(r['new_note'])} |")
+    return "\n".join(out) + "\n"
+
+
+def compare(first: int = 1, last: int = 40) -> Path:
+    charts = range(first, last + 1)
+    old = read_answers(OUT / OLD_ANSWERS_NAME)
+    if not old:
+        sys.exit(f"{OUT / OLD_ANSWERS_NAME} not found or empty")
+    c = compare_calls(old, read_answers(), charts)
+    path = OUT / COMPARE_NAME
+    path.write_text(compare_report(c, charts), encoding="utf-8")
+    return path
+
+
 def write_answers(rows: list[dict], path: Path | None = None) -> None:
     """All answers, one row per chart, written atomically (to ANSWERS as it is at call time)."""
     path = path or ANSWERS
@@ -617,6 +702,10 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")   # always the current page and charts
+        super().end_headers()
+
     def _json(self, code: int, body) -> None:
         raw = json.dumps(body).encode()
         self.send_response(code)
@@ -634,9 +723,12 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path != "/answers":
             return self._json(404, {"error": "not found"})
         try:
-            rows = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if not isinstance(body, dict) or body.get("round") != ROUND:
+                return self._json(409, {"error": "this page is out of date: reload it"})
+            rows = body.get("rows")
             if not isinstance(rows, list):
-                raise ValueError("expected a list")
+                raise ValueError("expected a list of rows")
             write_answers(rows)
             return self._json(200, {"saved": len(rows), "file": str(ANSWERS)})
         except (ValueError, OSError) as e:
@@ -677,7 +769,10 @@ def main() -> None:
     r.add_argument("--months", type=int, default=6)
     r.add_argument("--assumed-cost", type=float, default=None)
     p = sub.add_parser("page")
-    for q in (s, p):
+    c = sub.add_parser("compare", help=f"old vs new calls on the redone charts -> {COMPARE_NAME}")
+    c.add_argument("--first", type=int, default=1)
+    c.add_argument("--last", type=int, default=40)
+    for q in (s, p, c):
         q.add_argument("--out", type=Path, default=None,
                        help="folder with review.html etc. (default logs/calibration); use a copy for checks")
     args = ap.parse_args()
@@ -689,6 +784,9 @@ def main() -> None:
         redraw(args)
     elif args.cmd == "serve":
         serve(args)
+    elif args.cmd == "compare":
+        path = compare(args.first, args.last)
+        print(path.read_text(encoding="utf-8"))
     else:
         write_page(json.loads((OUT / "review_items.json").read_text(encoding="utf-8")))
         print(f"wrote {OUT / 'review.html'}")

@@ -117,11 +117,19 @@
 const DATA = /*__DATA__*/null;
 const items = DATA.items;
 const served = location.protocol.startsWith('http');
-const KEY = 'brave-calibration-review-blind-' + DATA.made_uk;
+// Round 2 (2026-12-16): a new key, so calls saved in the browser in round 1 are not loaded
+// (round 1 calls are kept in review_answers_old_unblind.csv).
+const ROUND = 2;
+const KEY = `brave-calibration-review-round${ROUND}-` + DATA.made_uk;
+// Review order: chart START_AT to the last, then 01 up to START_AT - 1.
+const START_AT = 18;
+const order = [...items.keys()].sort((a, b) =>
+  ((items[a].n < START_AT) - (items[b].n < START_AT)) || (items[a].n - items[b].n));
 let answers = {};          // chart -> {my_call, note}
 const rulesVerdict = (it) => it.verdict === 'accepted' ? 'yes' : 'no';
 const matchOf = (call, rules) => !call ? '' : call === 'unsure' ? 'unsure' : call === rules ? 'yes' : 'no';
-let i = 0;
+let p = 0;                 // position in `order`
+let i = 0;                 // items index = order[p]
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -144,7 +152,7 @@ function save(now) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     try {
-      const r = await fetch('/answers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rows()) });
+      const r = await fetch('/answers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ round: ROUND, rows: rows() }) });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || r.status);
       $('save').className = 'save muted';
@@ -159,13 +167,13 @@ function save(now) {
 function show() {
   const it = items[i];
   const a = answers[it.chart] || {};
-  $('pos').textContent = `Chart ${i + 1} of ${items.length}`;
+  $('pos').textContent = `Chart ${String(it.n).padStart(2, '0')} · ${p + 1} of ${items.length} in review order (${START_AT}-${items.length}, then 01-${String(START_AT - 1).padStart(2, '0')})`;
   const n = items.filter((x) => answers[x.chart]?.my_call).length;
   $('done').textContent = `${n} answered`;
   $('bar').style.width = `${100 * n / items.length}%`;
   $('name').textContent = `${it.pair} ${it.timeframe} · ${it.direction} zone`;
   $('sub').textContent = `${it.zone_time_uk} UK · height ${it.height_pips} pips`;
-  $('img').src = it.chart;
+  $('img').src = it.chart + '?v=' + encodeURIComponent(it.v || '');   // file hash: never a cached older drawing
   const call = a.my_call || '';
   $('hidden').classList.toggle('hidden', !!call);
   $('reveal').classList.toggle('hidden', !call);
@@ -182,8 +190,8 @@ function show() {
   if (!call) {                       // nothing about the verdict is in the page before the call
     $('verdict').textContent = ''; $('decided').innerHTML = ''; $('plan').textContent = ''; $('steps').innerHTML = '';
     $('note').value = '';
-    $('back').disabled = i === 0;
-    $('next').textContent = i === items.length - 1 ? 'Last chart' : 'Next ›';
+    $('back').disabled = p === 0;
+    $('next').textContent = p === order.length - 1 ? 'Last chart' : 'Next ›';
     return;
   }
   $('verdict').className = 'verdict ' + it.verdict;
@@ -202,8 +210,8 @@ function show() {
       <div class="agent">Depends on AGENT choice ${agent}: ${s.agent.map((k) => esc(DATA.agent_choices[k - 1])).join(' ')}</div></div></li>`;
   }).join('');
   $('note').value = a.note || '';
-  $('back').disabled = i === 0;
-  $('next').textContent = i === items.length - 1 ? 'Last chart' : 'Next ›';
+  $('back').disabled = p === 0;
+  $('next').textContent = p === order.length - 1 ? 'Last chart' : 'Next ›';
 }
 
 function setCall(v) {
@@ -213,7 +221,7 @@ function setCall(v) {
   save(true);
   show();
 }
-const go = (d) => { i = Math.max(0, Math.min(items.length - 1, i + d)); show(); window.scrollTo(0, 0); };
+const go = (d) => { p = Math.max(0, Math.min(order.length - 1, p + d)); i = order[p]; show(); window.scrollTo(0, 0); };
 
 document.querySelectorAll('.answer button').forEach((b) => b.addEventListener('click', () => setCall(b.dataset.a)));
 $('next').addEventListener('click', () => go(1));
@@ -271,8 +279,9 @@ async function start() {
     $('download').classList.remove('hidden');
     $('save').textContent = 'Opened as a file: answers stay in this browser. Use "Download CSV", or run the serve command to save to review_answers.csv directly.';
   }
-  const first = items.findIndex((x) => !answers[x.chart]?.my_call);
-  i = first < 0 ? 0 : first;
+  const first = order.findIndex((k) => !answers[items[k].chart]?.my_call);
+  p = first < 0 ? 0 : first;
+  i = order[p];
   show();
 }
 start();
