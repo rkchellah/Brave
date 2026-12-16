@@ -643,3 +643,13 @@ until the owner sets `OBSERVE_ONLY=false`.
   31 characters. The signal id is now 12 hex characters derived from the
   zone id (comment "Brave <12 hex>", as before v1); the zone id stays in
   `signal.zone.id`. No order was placed before the fix.
+- Fix (2026-12-16, shutdown): a bot that printed "Bot shut down cleanly"
+  stayed alive: the Firebase command listener runs on a non-daemon thread
+  that was never closed, so it kept handling the app's STOP/START next to
+  the new bot, and both wrote `control.json` ([WinError 5] on the rename).
+  Now: shutdown closes the listener (max 5 s wait) and ignores commands
+  from then on; the process always exits (`os._exit` after logging is
+  flushed, also when startup fails after Firebase connected); one bot per
+  account (`logs/accounts/<login>/bot.lock`, an OS lock freed when the
+  process ends; a second bot exits with code 5 naming the first one's
+  process id); `control.json` writes retry for up to 1 s on a locked file.

@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -207,13 +208,30 @@ def _decide(command, path: Path | None) -> tuple[str, str, object]:
     return ("started" if was else "already_running"), action, ts
 
 
+def _replace(src: Path, dst: Path, tries: int = 20, wait: float = 0.05) -> None:
+    """
+    Windows refuses a rename onto a file another process has open at that
+    instant ([WinError 5] Access is denied; seen 2026-12-16 when the app's
+    command and a CLI/second reader touched control.json together). Retry
+    for up to a second before giving up.
+    """
+    for attempt in range(tries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(wait)
+
+
 def _save(state: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="control_", suffix=".json", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2, sort_keys=True)
-        Path(tmp).replace(path)
+        _replace(Path(tmp), path)
     except Exception:
         try:
             os.unlink(tmp)

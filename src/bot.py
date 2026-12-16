@@ -46,8 +46,10 @@ import logging.handlers
 import os
 import sys
 import time as time_module
+import threading
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 
 import MetaTrader5 as mt5
 import firebase_admin
@@ -92,6 +94,7 @@ from pair_stats import PairBook  # noqa: E402
 from safety import LiveAccountError, account_mode, account_type, entry_refusal, require_demo  # noqa: E402
 from strategy import STRATEGY_VERSION, Strategy  # noqa: E402
 import strategy as strategy_module  # noqa: E402
+import instance_lock  # noqa: E402
 from trade_logger import list_open_fills, log_event, update_row, update_trade_outcome  # noqa: E402
 
 BOT_VERSION = "Brave v4.0"
@@ -197,9 +200,13 @@ class BraveBot:
     NEWS_PUBLISH_INTERVAL  = 300    # matches the Finnhub and calendar caches
 
     def __init__(self):
+        # One bot per account: refuse before touching Firebase, MT5 or any file
+        self._instance_lock = instance_lock.acquire(Path(LOG_DIR) / "bot.lock")
         # firebase_enabled MUST be set first — the Firebase listener thread
         # can fire before __init__ completes and call _update_status.
         self.firebase_enabled     = False
+        self._stopping            = False
+        self._command_listener    = None
         self.publisher            = None
         self._status_local: dict  = {}       # what bot_status is built from (step 9)
         self._force_status        = True     # publish bot_status at the next tick
@@ -376,7 +383,7 @@ class BraveBot:
 
             # The listener replays the current `commands` value on attach;
             # control.handle_app_command ignores commands older than the last one handled.
-            self.command_ref.listen(self._handle_command)
+            self._command_listener = self.command_ref.listen(self._handle_command)
 
             log.info("Firebase connected — command listener active")
             return True
@@ -388,6 +395,8 @@ class BraveBot:
 
     def _handle_command(self, event) -> None:
         """STOP / START from the app (D22). START clears only the manual stop."""
+        if self._stopping:
+            return      # shutting down: the next bot handles commands
         try:
             command = event.data if isinstance(event.data, dict) else {}
             outcome = control.handle_app_command(event.data)
@@ -1094,7 +1103,25 @@ class BraveBot:
                 mt5.shutdown()
             except Exception:
                 pass
+            self.close()
             log.info("Bot shut down cleanly")
+
+    def close(self) -> None:
+        """
+        Stop listening for app commands and release the one-bot lock. Without
+        this the Firebase listener thread kept the process alive after
+        "shut down cleanly" and it went on handling STOP/START (2026-12-16).
+        """
+        self._stopping = True
+        listener, self._command_listener = self._command_listener, None
+        if listener is not None:
+            # close() joins the listener thread; never let a stuck connection block the exit
+            t = threading.Thread(target=listener.close, daemon=True)
+            t.start()
+            t.join(5)
+        if getattr(self, "_instance_lock", None) is not None:
+            instance_lock.release(self._instance_lock)
+            self._instance_lock = None
 
 
 # ── CLI ───────────────────────────────────────────────────────────────
@@ -1166,25 +1193,50 @@ def _cli(argv: list[str]) -> bool:
     return False
 
 
-if __name__ == "__main__":
-    if _cli(sys.argv[1:]):
-        sys.exit(0)
+def _exit(code: int) -> None:
+    """
+    Leave the process for certain. A Firebase listener thread that is still
+    attached (for example when startup fails after Firebase connected) would
+    otherwise keep Python running after sys.exit.
+    """
+    logging.shutdown()
+    os._exit(code)
 
+
+def main() -> int:
+    if _cli(sys.argv[1:]):
+        return 0
+    bot = None
     try:
-        BraveBot().run()
+        bot = BraveBot()
+        bot.run()
+        return 0
+    except instance_lock.AlreadyRunning as e:
+        log.critical(f"REFUSING TO START — {e}")
+        return 5
     except ConfigError as e:
         log.error(str(e))
-        sys.exit(1)
+        return 1
     except LiveAccountError as e:
         log.critical(f"REFUSING TO TRADE — {e}")
-        sys.exit(2)
+        return 2
     except version_module.FingerprintMismatch as e:
         log.critical(f"REFUSING TO START — {e}")
-        sys.exit(3)
+        return 3
     except BaselineOnEcnRefused as e:
         log.critical(f"REFUSING TO START — {e}")
-        sys.exit(4)
+        return 4
+    except KeyboardInterrupt:
+        log.info("Stopped during startup (Ctrl+C)")
+        return 0
     except Exception as e:
         log.error(f"Failed to start: {e}")
         traceback.print_exc()
-        sys.exit(1)
+        return 1
+    finally:
+        if bot is not None:
+            bot.close()
+
+
+if __name__ == "__main__":
+    _exit(main())

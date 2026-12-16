@@ -41,6 +41,9 @@ def clean_control_state():
 def bot(monkeypatch, tmp_path):
     b = object.__new__(BraveBot)
     b.firebase_enabled    = False
+    b._stopping           = False
+    b._command_listener   = None
+    b._instance_lock      = None
     b.halted              = False
     b._control_checked_at = 0.0
     b._guard_code         = None
@@ -479,3 +482,47 @@ def test_markets_open_is_refreshed_without_an_entry_cycle(bot, mt5, monkeypatch)
     fresh = servertime.to_server_epoch(datetime.now(timezone.utc)) - 5
     mt5.symbol_info_tick = lambda s: SimpleNamespace(time=fresh if s == "EURUSD" else fresh - 3600)
     assert bot._refresh_market_status() == {"EURUSD": "OPEN", "USDJPY": "CLOSED"}
+
+
+# ── Shutdown (2026-12-16: a "shut down" bot kept handling STOP/START) ─────
+def test_close_stops_the_command_listener_and_ignores_later_commands(bot, monkeypatch):
+    import control
+    closed, handled = [], []
+
+    class Listener:
+        def close(self):
+            closed.append(True)
+
+    bot._command_listener = Listener()
+    monkeypatch.setattr(control, "handle_app_command", lambda data: handled.append(data))
+    bot.close()
+    assert closed == [True] and bot._command_listener is None
+    bot._handle_command(SimpleNamespace(data={"action": "stop", "timestamp": "2026-12-16T10:00:00Z"}))
+    assert handled == [], "a closing bot must leave commands to the next one"
+
+
+def test_close_does_not_hang_on_a_stuck_listener(bot):
+    import threading
+    import time
+    release = threading.Event()
+
+    class Stuck:
+        def close(self):
+            release.wait(30)
+
+    bot._command_listener = Stuck()
+    started = time.monotonic()
+    bot.close()
+    release.set()
+    assert time.monotonic() - started < 10
+
+
+def test_main_exit_code_when_another_bot_holds_the_lock(monkeypatch):
+    import instance_lock
+
+    def refuse():
+        raise instance_lock.AlreadyRunning("Another Brave bot is already running")
+    monkeypatch.setattr(bot_module, "_cli", lambda argv: False)
+    monkeypatch.setattr(bot_module, "BraveBot", refuse)
+    assert bot_module.main() == 5
+

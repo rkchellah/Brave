@@ -128,3 +128,20 @@ def test_every_command_is_logged_with_time(control_path):
     assert [(r["action"], r["source"], r["outcome"]) for r in rows] == [
         ("stop", "app", "halted"), ("stop", "app", "ignored_stale")]
     assert rows[0]["issued_at"] == ts and rows[0]["timestamp"]
+
+
+def test_save_retries_while_windows_holds_control_json(tmp_path, monkeypatch):
+    """[WinError 5] on the rename (2026-12-16): retry instead of losing the STOP/START."""
+    from pathlib import Path
+    real, calls = Path.replace, []
+
+    def flaky(self, target):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError(5, "Access is denied")
+        return real(self, target)
+    monkeypatch.setattr(Path, "replace", flaky)
+    monkeypatch.setattr(control.time, "sleep", lambda s: None)
+    path = tmp_path / "control.json"
+    control._save({"halted": True}, path)
+    assert len(calls) == 3 and '"halted": true' in path.read_text(encoding="utf-8")
