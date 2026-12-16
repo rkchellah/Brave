@@ -1,9 +1,12 @@
 """
 sessions.py — the UK trading windows (D31), in Europe/London time.
 
-    New entries only 08:00–12:00 and 13:00–17:00 UK, Monday to Friday.
-    Every open trade is closed at 17:00 UK (D30), so nothing is held
-    17:00–08:00 UK.
+    New orders are placed only 08:00–12:00 and 13:00–17:00 UK, Monday to
+    Friday (D31). A pending order stays until it fills, whatever the
+    session, and a filled trade runs to its stop or target (owner,
+    2026-12-16, D42). The only time cut is the weekend: Friday 17:00 UK
+    every pending order is cancelled and every open trade closed (D42
+    interim, from D30's 17:00 close, until the owner decides).
 
 Europe/London handles GMT/BST. The guardrails' daily-loss day stays 00:00 UTC
 (D31); only the windows are UK time. Pure functions: pass `now` (aware UTC).
@@ -21,8 +24,8 @@ WINDOWS: tuple[tuple[time, time, str], ...] = (
     (time(8, 0), time(12, 0), "UK morning"),
     (time(13, 0), time(17, 0), "UK afternoon"),
 )
-DAY_OPEN = time(8, 0)        # holding is allowed 08:00–17:00 UK (lunch included)
-SESSION_CLOSE = time(17, 0)  # D30: everything closes here
+SESSION_CLOSE = time(17, 0)  # D42: Friday at this time everything closes for the weekend
+WEEK_CLOSE_DAY = 4           # Friday
 HOURS_UK = "08:00–12:00 and 13:00–17:00"
 
 
@@ -64,9 +67,25 @@ def next_open(now: datetime) -> datetime:
 
 
 def holding_allowed(now: datetime) -> bool:
-    """False from 17:00 to 08:00 UK and at weekends: open trades must be closed (D30)."""
+    """False from Friday 17:00 UK to Monday 00:00 UK: open trades close, pending orders go (D42)."""
     local = uk(now)
-    return local.weekday() < 5 and DAY_OPEN <= local.time() < SESSION_CLOSE
+    if local.weekday() < WEEK_CLOSE_DAY:
+        return True
+    return local.weekday() == WEEK_CLOSE_DAY and local.time() < SESSION_CLOSE
+
+
+def week_close(now: datetime) -> datetime:
+    """The next Friday 17:00 UK (as UTC) at or after `now`."""
+    local = uk(now)
+    day = local.date() + timedelta(days=(WEEK_CLOSE_DAY - local.weekday()) % 7)
+    at = _utc(day, SESSION_CLOSE)
+    return at if at > now else _utc(day + timedelta(days=7), SESSION_CLOSE)
+
+
+def session_label(now: datetime) -> str:
+    """Where a fill happened: the D31 window name, or "Outside UK windows" (the fill time is stored too)."""
+    win = current_window(now)
+    return win[0] if win else "Outside UK windows"
 
 
 def session_status(now: datetime) -> dict:

@@ -283,8 +283,8 @@ def place_limit(symbol: str, signal: dict, comment: str = "Brave") -> dict:
     Place a BUY LIMIT / SELL LIMIT at the signal's entry price, stop and target
     attached (D30, D33). Same checks as place_order: demo account, trading
     allowed, spread cap and TP >= 4x spread on a fresh quote, stops level.
-    ORDER_TIME_DAY: the broker removes it at the end of the server day if the
-    bot failed to cancel it. Never raises.
+    ORDER_TIME_GTC: it stays at the broker until it fills or the bot cancels
+    it, whatever the session (D42). Never raises.
     """
     try:
         signal = validate_signal(symbol, signal)
@@ -335,7 +335,7 @@ def place_limit(symbol: str, signal: dict, comment: str = "Brave") -> dict:
             "tp":        tp,
             "magic":     MAGIC_NUMBER,
             "comment":   comment[:31],
-            "type_time": mt5.ORDER_TIME_DAY,
+            "type_time": mt5.ORDER_TIME_GTC,
         }
         log.info(f"[{symbol}] Sending {direction} LIMIT {lot} lots @ {price} (SL {sl} / TP {tp})")
         result = _send_with_fallbacks(request, info, symbol)

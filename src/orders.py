@@ -8,7 +8,7 @@ tick, cancels an order when:
 
     the bot is stopped                     "Bot stopped"
     a guardrail blocks new trades          "Guardrail: <code>"
-    the UK entry window ends               "Entry window ended (17:00 UK)"
+    the weekend starts (Friday 17:00 UK)   "Weekend close (Fri 17:00 UK)"
     a news blackout starts (or the         the news filter's reason
       calendar is down: fails closed)
     the zone fails: a closed bar on the    "Zone failed: price closed beyond its far edge"
@@ -20,8 +20,9 @@ An order that fills becomes a trade: it is written to the trade log and the
 record removed. Each placement and cancellation is an activity event
 (order_placed / order_cancelled with the reason) and a line in the bot log.
 
-Broker-side backstop: orders are sent with ORDER_TIME_DAY, so the broker
-removes any the bot failed to cancel at the end of the server day.
+A session or window ending does NOT cancel an order: it waits at the broker
+until price reaches it (owner, 2026-12-16, D42). Orders are sent
+ORDER_TIME_GTC for that reason.
 
 The checks needing strategy data take callables: `closed_close(symbol, tf)`
 (close of the last closed bar) and `trend_of(symbol)` ("UP"/"DOWN"/None).
@@ -49,6 +50,7 @@ ORDERS_PATH = Path(LOG_DIR) / "orders.json"
 
 BOT_STOPPED = "Bot stopped"
 ZONE_FAILED = "Zone failed: price closed beyond its far edge"
+WEEKEND_CLOSE = "Weekend close (Fri 17:00 UK)"
 
 
 # ── Pure rules ────────────────────────────────────────────────────────
@@ -77,8 +79,8 @@ def cancel_reason(order: dict, now: datetime, *, halted: bool, guard_code: str |
     if guard_code:
         return f"Guardrail: {guard_code}"
     expires = datetime.fromisoformat(order["expires_at"])
-    if now >= expires or not sessions.in_entry_window(now):
-        return f"Entry window ended ({sessions.uk(expires).strftime('%H:%M')} UK)"
+    if now >= expires or not sessions.holding_allowed(now):
+        return WEEKEND_CLOSE
     state, reason = news
     if state != "CLEAR":
         return reason or f"News: {state}"
@@ -113,7 +115,7 @@ class OrderBook:
             return {}
         except (OSError, ValueError) as e:
             log.error(f"orders: could not read {self.path.name} ({e}) — starting empty; "
-                      "orders still at the broker are cancelled by ORDER_TIME_DAY")
+                      "orders still at the broker are no longer managed — check MT5")
             return {}
 
     def _save(self) -> None:
@@ -127,8 +129,7 @@ class OrderBook:
     def add(self, ticket: int, symbol: str, signal: dict, lot: float, digits: int,
             now: datetime | None = None) -> dict:
         now = now or datetime.now(timezone.utc)
-        win = sessions.current_window(now)
-        expires = win[1] if win else now
+        expires = sessions.week_close(now)
         order = {
             "order_id": str(ticket), "symbol": symbol, "direction": signal["direction"],
             "type": "limit", "digits": digits, "lot": lot,
@@ -136,7 +137,7 @@ class OrderBook:
             "sl": float(signal["suggested_sl"]), "tp": float(signal["suggested_tp"]),
             "zone": dict(signal["zone"]),
             "placed_at": now.isoformat(), "expires_at": expires.isoformat(),
-            "expires_reason": f"entry window ends {sessions.uk(expires).strftime('%H:%M')} UK",
+            "expires_reason": "weekend close, Friday 17:00 UK",
             "signal": {k: v for k, v in signal.items() if isinstance(v, (str, int, float, bool, dict, type(None)))},
         }
         self.orders[str(ticket)] = order

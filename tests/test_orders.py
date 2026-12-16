@@ -26,7 +26,7 @@ def trading_allowed(monkeypatch):
     import trade_executor as _te
     monkeypatch.setattr(_te, "OBSERVE_ONLY", False)
 
-def order(direction="BUY", far=1.08320, expires="2026-12-14T17:00:00+00:00"):
+def order(direction="BUY", far=1.08320, expires="2026-12-18T17:00:00+00:00"):   # Fri 17:00 UK
     return {"direction": direction, "zone": {"timeframe": "M5", "near": 1.084, "far": far},
             "expires_at": expires}
 
@@ -51,10 +51,17 @@ def test_cancel_when_stopped_or_guardrail():
     assert reason(guard_code="DAILY_LOSS") == "Guardrail: DAILY_LOSS"
 
 
-def test_cancel_at_end_of_entry_window():
-    assert reason(now=datetime(2026, 12, 14, 17, 0, tzinfo=UTC)) == "Entry window ended (17:00 UK)"
-    assert reason(now=datetime(2026, 12, 14, 12, 0, tzinfo=UTC),
-                  o=order(expires="2026-12-14T12:00:00+00:00")) == "Entry window ended (12:00 UK)"
+def test_window_end_does_not_cancel_owner_d42():
+    """Owner 2026-12-16: a pending order waits for price whatever the session."""
+    assert reason(now=datetime(2026, 12, 14, 12, 0, tzinfo=UTC)) is None     # UK lunch
+    assert reason(now=datetime(2026, 12, 14, 17, 0, tzinfo=UTC)) is None     # after 17:00 UK
+    assert reason(now=datetime(2026, 12, 15, 0, 10, tzinfo=UTC)) is None     # Asian session
+
+
+def test_cancel_at_weekend_close():
+    assert reason(now=datetime(2026, 12, 18, 16, 59, tzinfo=UTC)) is None
+    assert reason(now=datetime(2026, 12, 18, 17, 0, tzinfo=UTC)) == "Weekend close (Fri 17:00 UK)"
+    assert reason(now=datetime(2026, 12, 19, 10, 0, tzinfo=UTC)) == "Weekend close (Fri 17:00 UK)"
 
 
 def test_cancel_on_news_blackout_and_calendar_down():
@@ -104,8 +111,8 @@ def events(book):
 
 def test_add_records_order_and_emits_order_placed(book, tmp_path):
     saved = json.loads((tmp_path / "orders.json").read_text())
-    assert saved["81"]["expires_at"] == "2026-12-14T17:00:00+00:00"
-    assert saved["81"]["expires_reason"] == "entry window ends 17:00 UK"
+    assert saved["81"]["expires_at"] == "2026-12-18T17:00:00+00:00"          # that week's Friday 17:00 UK
+    assert saved["81"]["expires_reason"] == "weekend close, Friday 17:00 UK"
     ev = events(book)[0]
     assert ev["type"] == "order_placed" and ev["price"] == 1.084 and ev["zone"]["far"] == 1.0832
     assert "signal" not in book.public()["81"]
@@ -170,7 +177,7 @@ def test_place_limit_sends_pending_buy_limit_with_levels(mt5):
     result = trade_executor.place_limit("EURUSD", SIGNAL)
     assert result["ok"], result["error"]
     req = sent[0]
-    assert req["action"] == 5 and req["type"] == 2 and req["type_time"] == 1
+    assert req["action"] == 5 and req["type"] == 2 and req["type_time"] == mt5.ORDER_TIME_GTC
     assert (req["price"], req["sl"], req["tp"]) == (1.084, 1.0831, 1.0855)
 
 

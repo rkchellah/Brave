@@ -70,7 +70,7 @@ log = logging.getLogger(__name__)
 STRATEGY_NAME    = "SD-Zones"
 # Bump whenever a rule or parameter changes, so trades taken under different
 # rules are never pooled together in the performance stats (D18).
-STRATEGY_VERSION = "v1.0"
+STRATEGY_VERSION = "v1.1"   # v1.1: pending orders kept until filled (D42)
 
 ZONE_TFS   = ("M15", "M5")
 ZONE_DAYS  = 60          # same history the scan warms up on (zone_scan.WARMUP_DAYS)

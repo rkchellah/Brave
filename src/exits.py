@@ -7,8 +7,9 @@ exits.py — the exit manager (step 7, D30).
                               a level was not attached: a BUY's stop and
                               target trigger on the BID, a SELL's on the ASK
                               (bid/ask rule, AGENT #17).
-    17:00 UK close            every open trade is closed at 17:00 UK; nothing
-                              is held 17:00–08:00 UK or at weekends.
+    weekend close             every open trade is closed Friday 17:00 UK and
+                              nothing is held over the weekend (D42); on
+                              weekdays a trade runs to its stop or target.
     news exit                 open trades close NEWS_EXIT_MIN minutes before a
                               high-impact event for either currency.
 
@@ -72,7 +73,7 @@ def news_exit_due(event_time: datetime | None, now: datetime, minutes: int = NEW
 
 def exit_reason(direction: str, sl: float, tp: float, bid: float, ask: float,
                 now: datetime, news_event_time: datetime | None) -> str | None:
-    """Why this open trade must close now, or None. Order: levels, 17:00 UK, news."""
+    """Why this open trade must close now, or None. Order: levels, weekend, news."""
     hit = level_hit(direction, sl, tp, bid, ask)
     if hit:
         return hit
@@ -173,9 +174,8 @@ class ExitManager:
 
 
 # ── Positions still open at 00:00 UTC (owner, 2026-12-14) ─────────────
-# D30 closes everything at 17:00 UK, so a position open at midnight means an
-# exit failed or a trade was placed by hand. It also shifts the daily-loss
-# baseline (its floating P/L is not in the 00:00 balance). One alert a UTC day.
+# Since D42 the bot's own trades may run overnight, so only positions the bot
+# did not open (placed by hand) are reported. One alert a UTC day.
 MIDNIGHT_PATH = Path(LOG_DIR) / "midnight_check.json"
 
 
@@ -204,7 +204,7 @@ def check_midnight(positions, now: datetime, magic: int, emit: Callable,
     except (OSError, ValueError):
         pass
     midnight = datetime.fromisoformat(today).replace(tzinfo=timezone.utc)
-    found = open_at_midnight(positions, midnight, magic)
+    found = [p for p in open_at_midnight(positions, midnight, magic) if not p["bot"]]
     if found:
         names = ", ".join(f"{p['symbol']} #{p['ticket']}{'' if p['bot'] else ' (manual)'}" for p in found)
         emit("system", code="OPEN_AT_MIDNIGHT", positions=found,

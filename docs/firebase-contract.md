@@ -166,7 +166,7 @@ version is kept; the app filters on `strategy_version`.
 | `estimates.spread` | number \| null | Money value of the spread at entry. **Shown as "included in price", never subtracted again** (D25) | 8 |
 | `estimates.slippage` | number \| null | Money value of `slippage_pips`. Same rule | 8 |
 | `r_multiple` | number \| null | | ✅ |
-| `entry.session` | `"UK morning"` \| `"UK afternoon"` | The D31 window the order filled in | 8 |
+| `entry.session` | `"UK morning"` \| `"UK afternoon"` \| `"Outside UK windows"` | The D31 window the order filled in; since D42 a pending order can fill at any time, so `"Outside UK windows"` (the fill time is `opened_at`) | 8 |
 | `entry.spread_pips` / `entry.spread_pips_at_send` | number | At signal / on the tick the order was priced from | 8 (at signal: in the evaluation log and the `SETUP_BLOCKED` alert only) |
 | `entry.zone` | object | `{timeframe, near, far}`: the zone the entry came from (`near` = entry edge, `far` = the edge the stop sits beyond). Replaces `entry.atr_pips` (D23's ATR stop is gone, D30) | 8 |
 | `entry.news_state` | string | `CLEAR` for every executed trade; kept for the record | ✅ |

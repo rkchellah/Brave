@@ -178,6 +178,6 @@ def test_trend_of_needs_h4_h1_agreement_and_no_range(monkeypatch):
 def test_describe_is_fingerprintable_and_names_the_rules():
     import json
     d = strategy.Strategy.describe()
-    assert d["name"] == "SD-Zones" and d["version"] == "v1.0"
+    assert d["name"] == "SD-Zones" and d["version"] == "v1.1"
     assert "D40" in d["params"]["rules"] and d["params"]["agent_choices_live"]
     json.dumps(d)

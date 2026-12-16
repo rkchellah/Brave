@@ -817,14 +817,13 @@ class BraveBot:
         if info is None:
             log.error(f"[ledger] {symbol} #{ticket}: no symbol info — trade not recorded in trades.json")
             return None
-        win = sessions.current_window(datetime.fromisoformat(opened_at))
         trade = self.ledger.open_trade(
             trade_id=ticket, version=STRATEGY_VERSION, fingerprint=self.fingerprint, symbol=symbol,
             direction=direction, digits=info.digits, point=info.point, lot=lot, opened_at=opened_at,
             asked_price=asked, fill_price=fill, sl=sl, tp=tp,
             tick_value=info.trade_tick_value, tick_size=info.trade_tick_size,
             spread_pips=spread_signal, spread_pips_at_send=spread_send,
-            session=win[0] if win else None, news_state=news_state, zone=zone,
+            session=sessions.session_label(datetime.fromisoformat(opened_at)), news_state=news_state, zone=zone,
             order_id=order_id, signal_id=signal_id)
         activity.emit("trade_opened", symbol=symbol, direction=direction, trade_id=str(ticket),
                       trade_number=trade["number"], lot=lot, asked_price=asked, fill_price=fill,
@@ -1020,7 +1019,7 @@ class BraveBot:
         self._apply_control_state()
         self._run_exits()            # D30 exits: every tick, also while STOPPED (D22)
         self._check_midnight()       # alert once a UTC day if a position was open at 00:00
-        self._manage_orders()        # pending limits: fills, and cancels (stopped, halt, window, news, zone)
+        self._manage_orders()        # pending limits: fills, and cancels (stopped, halt, weekend, news, zone, trend)
         self._observe_equity()
         self._update_fast_status()
         self._reconcile_closed_trades()

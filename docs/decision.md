@@ -653,3 +653,30 @@ until the owner sets `OBSERVE_ONLY=false`.
   account (`logs/accounts/<login>/bot.lock`, an OS lock freed when the
   process ends; a second bot exits with code 5 naming the first one's
   process id); `control.json` writes retry for up to 1 s on a locked file.
+
+### D42 — Pending orders wait for price; trades run to stop or target (Owner, 2026-12-16)
+**Owner's words:** "lets not cancel orders that have not been executed",
+"regardless of the session"; "17:00 UK does not mean the market is closed …
+if the trade is executed in asian … we record that, that way by the end of
+100 trades i will know which sessions and time are most effective. I'm
+testing the bot and this is not the final version."
+**Decision:** D31's windows limit when the bot *places* an order, not when it
+fills. A pending order is no longer cancelled when a window ends (overrules
+D38's window cancel), and the D30 17:00 UK close no longer applies on
+weekdays: a filled trade runs to its stop or target.
+**Built:**
+- Orders are sent `ORDER_TIME_GTC` (was `ORDER_TIME_DAY`, which made the
+  broker drop them at the end of the server day, 22:00 UK).
+- `entry.session` is the window the trade filled in, or
+  `"Outside UK windows"`; the fill time is recorded (`opened_at`), so the
+  100-trade review can group by session and hour.
+- The 00:00 UTC alert now reports only positions the bot did not open.
+- Strategy version **v1.1** (the fingerprint covers the exit rules; no trade
+  was filled under v1.0, so nothing is lost from the 100-trade count).
+**Agent, interim, until the owner decides:** the weekend. Friday 17:00 UK
+every pending order is cancelled and every open trade closed (D30's close kept
+for Fridays only), so nothing is held while the market is shut.
+**Unchanged, owner to confirm:** a pending order is still cancelled when the
+owner presses STOP, a guardrail blocks, a high-impact news blackout starts or
+the calendar is down, the zone fails, or the H4/H1 trend changes (D38). The
+news exit (close 10 min before high-impact news, D30) also still applies.

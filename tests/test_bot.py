@@ -331,7 +331,7 @@ def test_midnight_alert_once_a_day(tmp_path):
                  _pos(2, datetime(2026, 12, 14, 23, 30, tzinfo=timezone.utc), magic=0, symbol="GBPUSD"),
                  _pos(3, datetime(2026, 12, 15, 0, 0, 10, tzinfo=timezone.utc))]
     found = exits.check_midnight(positions, now, 234000, emit, path)
-    assert [p["ticket"] for p in found] == [1, 2]
+    assert [p["ticket"] for p in found] == [2], "the bot's own overnight trades are normal since D42"
     assert got[0][0] == "system" and got[0][1]["code"] == "OPEN_AT_MIDNIGHT"
     assert "GBPUSD #2 (manual)" in got[0][1]["reason"]
     assert exits.check_midnight(positions, now, 234000, emit, path) is None and len(got) == 1
