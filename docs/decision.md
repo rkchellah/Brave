@@ -680,3 +680,13 @@ for Fridays only), so nothing is held while the market is shut.
 owner presses STOP, a guardrail blocks, a high-impact news blackout starts or
 the calendar is down, the zone fails, or the H4/H1 trend changes (D38). The
 news exit (close 10 min before high-impact news, D30) also still applies.
+- Fix (agent, 2026-12-17): on 2026-12-16 18:18 SAST the internet dropped and
+  the bot stopped tracking its three GTC orders (EURUSD, GBPUSD, USDCAD) as
+  "Expired or removed outside the bot" while they were still at the broker.
+  The owner saw them in MT5 but not in the app, and they blocked their pairs
+  (`PAIR_OPEN`). Now `orders.py` skips a pass when MT5 gives no order list or
+  the terminal has no broker connection, and adopts any order at the broker
+  with the bot's magic number that it does not hold, taking the zone from the
+  `order_placed` event in the activity log (no record → no zone-fail check;
+  every other cancel rule applies). Manual orders (other magic numbers) are
+  never adopted.

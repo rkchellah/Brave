@@ -233,7 +233,7 @@ class BraveBot:
         self.ledger      = Ledger()
         self.orders      = orders_module.OrderBook(mt5, closed_close=_last_closed_close,
                                                   trend_of=strategy_module.trend_of,
-                                                  on_fill=self._on_limit_fill)
+                                                  on_fill=self._on_limit_fill, magic=MAGIC_NUMBER)
         self.exits       = exits.ExitManager(mt5, close_position, self.news_filter.next_event_time,
                                              MAGIC_NUMBER)
 

@@ -93,6 +93,7 @@ def test_limit_price_side():
 # ── The book ──────────────────────────────────────────────────────────
 @pytest.fixture
 def book(mt5, tmp_path):
+    mt5.terminal_info = lambda: SimpleNamespace(connected=True)
     mt5.orders_get = lambda **k: [SimpleNamespace(ticket=81)]
     mt5.positions_get = lambda **k: []
     sent = []
@@ -134,6 +135,7 @@ def test_failed_cancel_keeps_the_order(book, mt5):
 
 def test_fill_is_detected_and_handed_on(mt5, tmp_path):
     fills = []
+    mt5.terminal_info = lambda: SimpleNamespace(connected=True)
     mt5.orders_get = lambda **k: []
     mt5.positions_get = lambda **k: [SimpleNamespace(ticket=81, identifier=81, price_open=1.084,
                                                      volume=0.01, time=0)]
@@ -145,12 +147,67 @@ def test_fill_is_detected_and_handed_on(mt5, tmp_path):
 
 
 def test_order_removed_elsewhere_is_reported(mt5, tmp_path):
+    mt5.terminal_info = lambda: SimpleNamespace(connected=True)
     mt5.orders_get = lambda **k: []
     mt5.positions_get = lambda **k: []
     b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl")
     b.add(81, "EURUSD", SIGNAL, 0.01, 5, now=T)
     out = b.manage(T, halted=False, guard_code=None, news_status=lambda s: CLEAR)
     assert out[0]["reason"] == "Expired or removed outside the bot"
+
+
+@pytest.mark.parametrize("answer, terminal", [
+    (None, SimpleNamespace(connected=True)),          # MT5 gave no order list
+    ([], SimpleNamespace(connected=False)),           # terminal lost the broker (2026-12-16 18:18)
+    ([], None),                                       # terminal not reachable
+])
+def test_dead_link_never_drops_or_cancels_orders(mt5, tmp_path, answer, terminal):
+    mt5.terminal_info = lambda: terminal
+    mt5.orders_get = lambda **k: answer
+    mt5.positions_get = lambda **k: []
+    b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl")
+    b.add(81, "EURUSD", SIGNAL, 0.01, 5, now=T)
+    assert b.manage(T, halted=True, guard_code=None, news_status=lambda s: CLEAR) == []
+    assert "81" in b.orders
+
+
+def broker_order(ticket=81, magic=777, type_=2, symbol="EURUSD"):
+    return SimpleNamespace(ticket=ticket, magic=magic, type=type_, symbol=symbol, price_open=1.084,
+                           sl=1.0831, tp=1.0855, volume_current=0.01, comment="Brave abc123def456")
+
+
+def test_untracked_bot_order_is_adopted_with_its_zone(mt5, tmp_path):
+    """The three orders lost on 2026-12-16 come back under management."""
+    mt5.terminal_info = lambda: SimpleNamespace(connected=True)
+    mt5.positions_get = lambda **k: []
+    mt5.symbol_info = lambda s: SimpleNamespace(digits=5)
+    mt5.orders_get = lambda **k: []
+    first = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl")
+    first.add(81, "EURUSD", SIGNAL, 0.01, 5, now=T)           # writes order_placed
+    first.orders.clear(); first._save()                       # the book lost it
+    mt5.orders_get = lambda **k: [broker_order(), broker_order(ticket=90, magic=0)]
+    b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl", magic=777)
+    assert b.manage(T, halted=False, guard_code=None, news_status=lambda s: CLEAR) == []
+    assert list(b.orders) == ["81"]                           # the manual order (magic 0) is left alone
+    o = b.orders["81"]
+    assert o["direction"] == "BUY" and o["zone"]["far"] == 1.0832 and o["signal"]["signal_id"] == "abc123def456"
+    assert o["expires_at"] == "2026-12-18T17:00:00+00:00"
+    # and the normal rules now apply to it
+    mt5.order_send = lambda req: SimpleNamespace(retcode=10009, comment="")
+    mt5.last_error = lambda: (0, "")
+    out = b.manage(T, halted=True, guard_code=None, news_status=lambda s: CLEAR)
+    assert out[0]["reason"] == "Bot stopped"
+
+
+def test_adopted_order_without_a_record_skips_only_the_zone_check(mt5, tmp_path):
+    mt5.terminal_info = lambda: SimpleNamespace(connected=True)
+    mt5.positions_get = lambda **k: []
+    mt5.symbol_info = lambda s: SimpleNamespace(digits=5)
+    mt5.orders_get = lambda **k: [broker_order(type_=3)]
+    b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl",
+                         closed_close=lambda s, tf: 9.9, magic=777)
+    assert b.manage(T, halted=False, guard_code=None, news_status=lambda s: CLEAR) == []
+    assert b.orders["81"]["direction"] == "SELL" and b.orders["81"]["zone"]["far"] is None
 
 
 def test_book_survives_restart(book, mt5, tmp_path):
