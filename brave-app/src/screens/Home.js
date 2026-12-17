@@ -160,7 +160,7 @@ function SessionCard({ d, dim }) {
       <Row label="Entry window" value={s.open ? `Open · ${s.name}` : 'Closed'}
            valueColor={s.open ? colors.green : colors.muted} />
       <Row label={s.open ? 'New entries until' : 'Next opens'} value={hmUk(s.open ? s.until : s.next_open)} />
-      <T size={11} color={colors.muted}>UK session hours {s.hours_uk} (Europe/London). All trades close at 17:00 UK.</T>
+      <T size={11} color={colors.muted}>UK session hours {s.hours_uk} (Europe/London). Orders are placed only in these hours; they wait until price reaches them and a filled trade runs to its stop or target. Everything closes Friday 17:00 UK.</T>
     </Card>
   );
 }

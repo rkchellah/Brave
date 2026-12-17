@@ -262,10 +262,15 @@ def trend_of(symbol: str) -> str | None:
     "UP" / "DOWN" when H4 and H1 agree and H1 is not ranging (S4/S7/S8) on the
     last closed bars, else None. orders.py cancels a pending order whose
     direction this no longer matches.
+
+    "UNKNOWN" when MT5 did not give the H4/H1 bars: no answer is not a trend
+    change, so orders.py skips the trend check that pass (a USDJPY order was
+    cancelled 2 s after placement on 2026-12-17, most likely this way).
     """
     htf = _htf(symbol, _state(symbol))
     if htf is None:
-        return None
+        log.warning(f"[{symbol}] trend check: no H4/H1 bars from MT5 — trend unknown this pass")
+        return "UNKNOWN"
     i4, i1 = len(htf["h4b"]["time"]) - 1, len(htf["h1b"]["time"]) - 1
     t4, t1 = htf["h4"].trend[i4], htf["h1"].trend[i1]
     if t1 == 0 or t4 != t1 or zr.is_ranging(htf["h1"].trend, i1):

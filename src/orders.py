@@ -69,7 +69,12 @@ def zone_failed(direction: str, far: float, last_close: float | None) -> bool:
     return last_close < far if direction == "BUY" else last_close > far
 
 
+TREND_UNKNOWN = "UNKNOWN"     # trend_of could not read the bars: skip the check, never cancel on it
+
+
 def trend_changed(direction: str, trend: str | None) -> bool:
+    if trend == TREND_UNKNOWN:
+        return False
     return trend != ("UP" if direction == "BUY" else "DOWN")
 
 

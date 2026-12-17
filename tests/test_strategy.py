@@ -175,6 +175,13 @@ def test_trend_of_needs_h4_h1_agreement_and_no_range(monkeypatch):
     assert strategy.trend_of("EURUSD") is None
 
 
+def test_trend_of_no_bars_is_unknown_not_none(monkeypatch):
+    """No H4/H1 bars from MT5 must not look like 'no trend' (USDJPY, 2026-12-17)."""
+    monkeypatch.setattr(strategy, "_state", lambda s: strategy._PairState())
+    monkeypatch.setattr(strategy, "_htf", lambda s, _st: None)
+    assert strategy.trend_of("USDJPY") == "UNKNOWN"
+
+
 def test_describe_is_fingerprintable_and_names_the_rules():
     import json
     d = strategy.Strategy.describe()

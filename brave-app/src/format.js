@@ -69,7 +69,7 @@ export const localZone = () => {
 export const EXIT_LABEL = {
   take_profit: 'take-profit',
   stop_loss: 'stop-loss',
-  session_close: '17:00 UK close',
+  session_close: 'Friday 17:00 UK close',
   news_exit: 'news exit',
   stop_out: 'stop-out',
   manual: 'manual',

@@ -2,11 +2,28 @@
 
 ## Current state (2026-12-14) — read before the older notes below
 
+**2026-12-17: the bot is trading on the ECN demo** (`OBSERVE_ONLY=false`
+since 2026-12-16 11:56 SAST), strategy **v1.1**. No order has filled yet.
+- D42 (owner): orders are placed only in the UK windows but sent GTC and
+  kept until filled; a filled trade runs to its stop or target. Friday
+  17:00 UK cancels and closes everything (agent interim, owner to confirm).
+  `entry.session` can be "Outside UK windows".
+- One bot per account (`bot.lock`, exit code 5); shutdown always exits.
+- Fixed 2026-12-17: a lost connection made the bot stop tracking its GTC
+  orders while they stayed at the broker (in MT5, not in the app, pairs
+  blocked). It now skips passes without a broker connection and adopts the
+  bot's own untracked orders (see D42's fix note). A missing H4/H1 read no
+  longer counts as a trend change (a USDJPY order was cancelled 2 s after
+  placement that way, most likely; not proven).
+- Owner confirmed: v1's far targets (26R–167R) follow JeaFx on purpose.
+- App text updated (Friday close); needs a new build to reach the phone.
+- Open: zones marked used by technical cancels (6 in `zones_used.json`,
+  none filled) stay used: owner to decide whether to release them.
+
 **2026-12-16: strategy v1 is in the bot (D41).** `src/strategy.py` runs
 the scan's rule code live (M15/M5 zones, H4/H1 trend, limit at the near
-edge). `OBSERVE_ONLY` is still true: the owner flips it in `.env` to trade
-on the ECN demo. Dry run found a USDCAD setup; see D41 for what is still
-open before trading (costs, calibration after D40, zone height).
+edge). Dry run found a USDCAD setup; see D41 for what is still open before
+trading (costs, calibration after D40, zone height).
 
 **2026-12-16: Z8 changed (D40).** Calibration round 2 pointed at Z8; the
 owner checked JeaFx Ep.2/3/4 transcripts and approved the narrowed rule:

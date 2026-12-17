@@ -80,6 +80,7 @@ def test_trend_change_only_when_a_trend_source_is_wired():
     assert reason(trend="DOWN", check_trend=False) is None
     assert reason(trend="DOWN", check_trend=True) == "Trend changed: no longer UP"
     assert reason(trend=None, check_trend=True) == "Trend changed: no longer UP"
+    assert reason(trend=orders.TREND_UNKNOWN, check_trend=True) is None     # bars missing: no cancel
     assert reason(o=order("SELL", far=1.09), trend="DOWN", check_trend=True, last_close=1.08) is None
 
 

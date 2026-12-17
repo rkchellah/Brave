@@ -690,3 +690,9 @@ news exit (close 10 min before high-impact news, D30) also still applies.
   `order_placed` event in the activity log (no record → no zone-fail check;
   every other cancel rule applies). Manual orders (other magic numbers) are
   never adopted.
+- Fix (agent, 2026-12-17): `strategy.trend_of` returns `"UNKNOWN"` when MT5
+  gives no H4/H1 bars, and `orders.py` skips the trend check on it. Before,
+  a failed read returned None, the same as "no trend", and cancelled the
+  order. Most likely cause of the USDJPY order cancelled 2 s after placement
+  on 2026-12-17 (no error was logged, so not proven). The zone it used stays
+  marked used (Z9); owner to decide whether technical cancels should free it.
