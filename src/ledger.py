@@ -209,7 +209,8 @@ class Ledger:
                    fill_price: float, sl: float, tp: float, tick_value: float, tick_size: float,
                    spread_pips: float | None, spread_pips_at_send: float | None,
                    session: str | None, news_state: str, zone: dict | None = None,
-                   order_id: str | None = None, signal_id: str = "") -> dict:
+                   order_id: str | None = None, signal_id: str = "",
+                   at_fill: dict | None = None) -> dict:
         tid = str(trade_id)
         if tid in self.trades:
             return self.trades[tid]
@@ -229,7 +230,9 @@ class Ledger:
             "estimates": estimates(spread_pips, slip, pv, lot),
             "r_multiple": None,
             "entry": {"session": session, "spread_pips": spread_pips,
-                      "spread_pips_at_send": spread_pips_at_send, "zone": zone, "news_state": news_state},
+                      "spread_pips_at_send": spread_pips_at_send, "zone": zone, "news_state": news_state,
+                      # D43: trend and news when the fill was seen (limit orders only)
+                      "at_fill": at_fill},
             "signal_id": signal_id,
             # values at entry (AGENT #21): never replaced by later quotes
             "at_entry": {"tick_value": tick_value, "tick_size": tick_size, "pip": pip,

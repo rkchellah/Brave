@@ -37,7 +37,7 @@ def exit_rules() -> dict:
             "target": "nearer of swing or opposing imbalance, >= 1.5R", "min_rr": 1.5,
             "min_tp_spread_ratio": MIN_TP_SPREAD_RATIO,
             "session_close_uk": "Fri " + sessions.SESSION_CLOSE.strftime("%H:%M"),
-            "pending_orders": "kept until filled (GTC); cancelled Fri 17:00 UK",
+            "pending_orders": "kept until filled (GTC); cancelled only on DAILY_LOSS or DRAWDOWN_HALT",
             "news_exit_min": exits.NEWS_EXIT_MIN}
 
 

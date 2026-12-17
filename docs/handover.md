@@ -3,11 +3,14 @@
 ## Current state (2026-12-14) — read before the older notes below
 
 **2026-12-17: the bot is trading on the ECN demo** (`OBSERVE_ONLY=false`
-since 2026-12-16 11:56 SAST), strategy **v1.1**. No order has filled yet.
-- D42 (owner): orders are placed only in the UK windows but sent GTC and
-  kept until filled; a filled trade runs to its stop or target. Friday
-  17:00 UK cancels and closes everything (agent interim, owner to confirm).
-  `entry.session` can be "Outside UK windows".
+since 2026-12-16 11:56 SAST), strategy **v1.2** (2026-12-18). No order
+has filled yet.
+- D42/D43 (owner): orders are placed only in the UK windows, sent GTC, and
+  wait until filled. Only `DAILY_LOSS` / `DRAWDOWN_HALT` cancel them; STOP,
+  news, trend, zone and weekend do not (STOP = no new orders). Each fill
+  records trend and news in `entry.at_fill` instead. A filled trade runs to
+  its stop or target; open trades close Friday 17:00 UK (interim) and before
+  high-impact news. `entry.session` can be "Outside UK windows".
 - One bot per account (`bot.lock`, exit code 5); shutdown always exits.
 - Fixed 2026-12-17: a lost connection made the bot stop tracking its GTC
   orders while they stayed at the broker (in MT5, not in the app, pairs
@@ -16,7 +19,7 @@ since 2026-12-16 11:56 SAST), strategy **v1.1**. No order has filled yet.
   longer counts as a trend change (a USDJPY order was cancelled 2 s after
   placement that way, most likely; not proven).
 - Owner confirmed: v1's far targets (26R–167R) follow JeaFx on purpose.
-- App text updated (Friday close); needs a new build to reach the phone.
+- App text updated (orders wait, STOP sheet, Friday close for open trades); needs a new build to reach the phone.
 - Open: zones marked used by technical cancels (6 in `zones_used.json`,
   none filled) stay used: owner to decide whether to release them.
 

@@ -139,7 +139,7 @@ export default function App() {
       <TabBar tab={tab} onChange={(t) => { setTab(t); setTradeId(null); }} />
       {sheet === 'stop' && (
         <Sheet title="Stop the bot?" confirmLabel="Stop bot" onCancel={() => setSheet(null)} onConfirm={() => send('stop')}
-               body="Brave stops opening new trades. Open trades stay protected by their stop-loss and target. You can start it again from here or from the bot PC."
+               body="Brave stops placing new orders. Pending orders stay at the broker and can still fill; open trades keep their stop-loss and target. To remove a pending order, delete it in MT5. You can start Brave again from here or from the bot PC."
                note="This is logged in Activity with the time." />
       )}
       {sheet === 'start' && (

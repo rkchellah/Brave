@@ -185,6 +185,6 @@ def test_trend_of_no_bars_is_unknown_not_none(monkeypatch):
 def test_describe_is_fingerprintable_and_names_the_rules():
     import json
     d = strategy.Strategy.describe()
-    assert d["name"] == "SD-Zones" and d["version"] == "v1.1"
+    assert d["name"] == "SD-Zones" and d["version"] == "v1.2"
     assert "D40" in d["params"]["rules"] and d["params"]["agent_choices_live"]
     json.dumps(d)

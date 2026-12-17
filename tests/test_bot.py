@@ -526,3 +526,26 @@ def test_main_exit_code_when_another_bot_holds_the_lock(monkeypatch):
     monkeypatch.setattr(bot_module, "BraveBot", refuse)
     assert bot_module.main() == 5
 
+
+
+def test_limit_fill_records_trend_and_news_at_fill(bot, mt5, tmp_path, monkeypatch):
+    """D43: no cancel for trend or news; the trade keeps both as seen at the fill."""
+    import bot as bot_module
+    import ledger
+    from types import SimpleNamespace
+    bot.ledger = ledger.Ledger(tmp_path / "trades.json")
+    bot.fingerprint = "abc123"
+    monkeypatch.setattr(bot_module, "update_row", lambda *a, **k: None)
+    monkeypatch.setattr(bot_module.strategy_module, "trend_of", lambda s: "DOWN")
+    bot.news_filter = SimpleNamespace(blackout_status=lambda s: ("BLACKOUT", "News blackout: CPI (USD)"))
+    mt5.symbol_info = lambda s: SimpleNamespace(digits=5, point=0.00001, trade_tick_value=1.0,
+                                                trade_tick_size=0.00001)
+    order = {"order_id": "81", "symbol": "EURUSD", "direction": "BUY", "price": 1.084,
+             "sl": 1.0831, "tp": 1.0855, "zone": {"timeframe": "M5", "near": 1.084, "far": 1.0832},
+             "signal": {"signal_id": "abc", "news_state": "CLEAR"}}
+    pos = SimpleNamespace(ticket=91, price_open=1.084, volume=0.01, time=1797778800)
+    bot._on_limit_fill(order, pos)
+    at_fill = bot.ledger.trades["91"]["entry"]["at_fill"]
+    assert at_fill["trend"] == "DOWN" and at_fill["trend_agrees"] is False
+    assert at_fill["news_state"] == "BLACKOUT" and at_fill["news_reason"].startswith("News blackout")
+    assert bot.ledger.trades["91"]["entry"]["news_state"] == "CLEAR"      # at placement, unchanged

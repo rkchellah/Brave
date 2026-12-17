@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Card, Chips, Screen, T } from '../ui';
 import { colors } from '../theme';
-import { EXIT_LABEL, dayKey, dayLabel, hm, money, price } from '../format';
+import { EXIT_LABEL, dayKey, dayLabel, expiry, hm, money, price } from '../format';
 
 const FILTERS = [
   { key: 'all', label: 'All' }, { key: 'trades', label: 'Trades' },
@@ -34,7 +34,7 @@ function describe(e, target) {
       return { title: `Order rejected ${e.symbol}`, dot: colors.red, sub: e.reason };
     case 'order_placed':
       return { title: `Order placed ${e.symbol} ${side(e.direction)}`, right: price(e.price, e.digits), dot: colors.pill,
-        sub: `Limit at the zone · ${zone} · expires ${hm(e.expires_at)}` };
+        sub: `Limit at the zone · ${zone} · ${expiry(e.expires_at)}` };
     case 'order_cancelled':
       return { title: `Order cancelled ${e.symbol} ${side(e.direction)}`, right: price(e.price, e.digits),
         dot: colors.faint, sub: e.reason };

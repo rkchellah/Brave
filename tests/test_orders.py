@@ -26,62 +26,24 @@ def trading_allowed(monkeypatch):
     import trade_executor as _te
     monkeypatch.setattr(_te, "OBSERVE_ONLY", False)
 
-def order(direction="BUY", far=1.08320, expires="2026-12-18T17:00:00+00:00"):   # Fri 17:00 UK
-    return {"direction": direction, "zone": {"timeframe": "M5", "near": 1.084, "far": far},
-            "expires_at": expires}
+# ── Pure rules (D43: only the two hard limits cancel) ─────────────────
+def test_only_daily_loss_and_drawdown_cancel():
+    import guardrails
+    assert set(orders.HARD_HALTS) == {guardrails.DAILY_LOSS, guardrails.DRAWDOWN_HALT}
+    assert orders.cancel_reason(guardrails.DAILY_LOSS) == "Guardrail: DAILY_LOSS"
+    assert orders.cancel_reason(guardrails.DRAWDOWN_HALT) == "Guardrail: DRAWDOWN_HALT"
+    for code in (None, guardrails.LOSS_STREAK_PAUSE, guardrails.HOURLY_LIMIT, guardrails.PAIR_OPEN,
+                 guardrails.STATE_UNREADABLE):
+        assert orders.cancel_reason(code) is None
+
+
+def test_trend_agrees_for_the_fill_record():
+    assert orders.trend_agrees("BUY", "UP") is True and orders.trend_agrees("SELL", "DOWN") is True
+    assert orders.trend_agrees("BUY", "DOWN") is False and orders.trend_agrees("BUY", None) is False
+    assert orders.trend_agrees("BUY", orders.TREND_UNKNOWN) is None
 
 
 CLEAR = ("CLEAR", "")
-
-
-def reason(o=None, now=T, **kw):
-    args = dict(halted=False, guard_code=None, news=CLEAR, last_close=1.0840, trend=None,
-                check_trend=False)
-    args.update(kw)
-    return orders.cancel_reason(o or order(), now, **args)
-
-
-# ── Pure rules ────────────────────────────────────────────────────────
-def test_nothing_to_cancel():
-    assert reason() is None
-
-
-def test_cancel_when_stopped_or_guardrail():
-    assert reason(halted=True) == "Bot stopped"
-    assert reason(guard_code="DAILY_LOSS") == "Guardrail: DAILY_LOSS"
-
-
-def test_window_end_does_not_cancel_owner_d42():
-    """Owner 2026-12-16: a pending order waits for price whatever the session."""
-    assert reason(now=datetime(2026, 12, 14, 12, 0, tzinfo=UTC)) is None     # UK lunch
-    assert reason(now=datetime(2026, 12, 14, 17, 0, tzinfo=UTC)) is None     # after 17:00 UK
-    assert reason(now=datetime(2026, 12, 15, 0, 10, tzinfo=UTC)) is None     # Asian session
-
-
-def test_cancel_at_weekend_close():
-    assert reason(now=datetime(2026, 12, 18, 16, 59, tzinfo=UTC)) is None
-    assert reason(now=datetime(2026, 12, 18, 17, 0, tzinfo=UTC)) == "Weekend close (Fri 17:00 UK)"
-    assert reason(now=datetime(2026, 12, 19, 10, 0, tzinfo=UTC)) == "Weekend close (Fri 17:00 UK)"
-
-
-def test_cancel_on_news_blackout_and_calendar_down():
-    assert reason(news=("BLACKOUT", "News blackout: CPI (USD) at 15:30 UTC")).startswith("News blackout")
-    assert reason(news=("CALENDAR_DOWN", "Economic calendar could not be loaded")) == \
-        "Economic calendar could not be loaded"
-
-
-def test_zone_failure_on_close_beyond_far_edge():
-    assert orders.zone_failed("BUY", 1.0832, 1.0831) and not orders.zone_failed("BUY", 1.0832, 1.0832)
-    assert orders.zone_failed("SELL", 1.2917, 1.2918) and not orders.zone_failed("SELL", 1.2917, 1.2916)
-    assert reason(last_close=1.08319) == orders.ZONE_FAILED
-
-
-def test_trend_change_only_when_a_trend_source_is_wired():
-    assert reason(trend="DOWN", check_trend=False) is None
-    assert reason(trend="DOWN", check_trend=True) == "Trend changed: no longer UP"
-    assert reason(trend=None, check_trend=True) == "Trend changed: no longer UP"
-    assert reason(trend=orders.TREND_UNKNOWN, check_trend=True) is None     # bars missing: no cancel
-    assert reason(o=order("SELL", far=1.09), trend="DOWN", check_trend=True, last_close=1.08) is None
 
 
 def test_limit_price_side():
@@ -100,8 +62,7 @@ def book(mt5, tmp_path):
     sent = []
     mt5.order_send = lambda req: sent.append(req) or SimpleNamespace(retcode=10009, comment="")
     mt5.last_error = lambda: (0, "")
-    b = orders.OrderBook(mt5, path=tmp_path / "orders.json", closed_close=lambda s, tf: 1.0840,
-                         activity_path=tmp_path / "activity.jsonl")
+    b = orders.OrderBook(mt5, path=tmp_path / "orders.json", activity_path=tmp_path / "activity.jsonl")
     b.sent = sent
     b.add(81, "EURUSD", SIGNAL, 0.01, 5, now=T)
     return b
@@ -113,24 +74,31 @@ def events(book):
 
 def test_add_records_order_and_emits_order_placed(book, tmp_path):
     saved = json.loads((tmp_path / "orders.json").read_text())
-    assert saved["81"]["expires_at"] == "2026-12-18T17:00:00+00:00"          # that week's Friday 17:00 UK
-    assert saved["81"]["expires_reason"] == "weekend close, Friday 17:00 UK"
+    assert saved["81"]["expires_at"] is None                                 # waits until filled (D43)
+    assert saved["81"]["expires_reason"] == "none: waits until filled (D43)"
     ev = events(book)[0]
     assert ev["type"] == "order_placed" and ev["price"] == 1.084 and ev["zone"]["far"] == 1.0832
     assert "signal" not in book.public()["81"]
 
 
-def test_manage_cancels_with_reason_and_emits(book):
-    out = book.manage(T, halted=False, guard_code=None,
-                      news_status=lambda s: ("BLACKOUT", "News blackout: CPI (USD) at 15:30 UTC"))
+def test_manage_cancels_on_daily_loss_and_emits(book):
+    out = book.manage(T, guard_code="DAILY_LOSS")
     assert book.sent == [{"action": 8, "order": 81}]
-    assert out[0]["type"] == "order_cancelled" and out[0]["reason"].startswith("News blackout")
+    assert out[0]["type"] == "order_cancelled" and out[0]["reason"] == "Guardrail: DAILY_LOSS"
     assert book.orders == {} and events(book)[-1]["type"] == "order_cancelled"
+
+
+@pytest.mark.parametrize("code", [None, "LOSS_STREAK_PAUSE", "HOURLY_LIMIT"])
+def test_order_waits_through_stop_pauses_weekend_and_days(book, code):
+    """Owner D43: STOP, pauses, news, trend, zone and the weekend no longer cancel."""
+    for now in (T, datetime(2026, 12, 18, 17, 30, tzinfo=UTC), datetime(2026, 12, 21, 9, 0, tzinfo=UTC)):
+        assert book.manage(now, guard_code=code) == []
+    assert book.sent == [] and "81" in book.orders
 
 
 def test_failed_cancel_keeps_the_order(book, mt5):
     mt5.order_send = lambda req: SimpleNamespace(retcode=10031, comment="no connection")
-    assert book.manage(T, halted=True, guard_code=None, news_status=lambda s: CLEAR) == []
+    assert book.manage(T, guard_code="DRAWDOWN_HALT") == []
     assert "81" in book.orders
 
 
@@ -143,7 +111,7 @@ def test_fill_is_detected_and_handed_on(mt5, tmp_path):
     b = orders.OrderBook(mt5, path=tmp_path / "o.json", on_fill=lambda o, p: fills.append((o, p)),
                          activity_path=tmp_path / "a.jsonl")
     b.add(81, "EURUSD", SIGNAL, 0.01, 5, now=T)
-    out = b.manage(T, halted=False, guard_code=None, news_status=lambda s: CLEAR)
+    out = b.manage(T, guard_code=None)
     assert out[0]["type"] == "order_filled" and fills and b.orders == {}
 
 
@@ -153,7 +121,7 @@ def test_order_removed_elsewhere_is_reported(mt5, tmp_path):
     mt5.positions_get = lambda **k: []
     b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl")
     b.add(81, "EURUSD", SIGNAL, 0.01, 5, now=T)
-    out = b.manage(T, halted=False, guard_code=None, news_status=lambda s: CLEAR)
+    out = b.manage(T, guard_code=None)
     assert out[0]["reason"] == "Expired or removed outside the bot"
 
 
@@ -168,7 +136,7 @@ def test_dead_link_never_drops_or_cancels_orders(mt5, tmp_path, answer, terminal
     mt5.positions_get = lambda **k: []
     b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl")
     b.add(81, "EURUSD", SIGNAL, 0.01, 5, now=T)
-    assert b.manage(T, halted=True, guard_code=None, news_status=lambda s: CLEAR) == []
+    assert b.manage(T, guard_code="DAILY_LOSS") == []
     assert "81" in b.orders
 
 
@@ -188,26 +156,25 @@ def test_untracked_bot_order_is_adopted_with_its_zone(mt5, tmp_path):
     first.orders.clear(); first._save()                       # the book lost it
     mt5.orders_get = lambda **k: [broker_order(), broker_order(ticket=90, magic=0)]
     b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl", magic=777)
-    assert b.manage(T, halted=False, guard_code=None, news_status=lambda s: CLEAR) == []
+    assert b.manage(T, guard_code=None) == []
     assert list(b.orders) == ["81"]                           # the manual order (magic 0) is left alone
     o = b.orders["81"]
     assert o["direction"] == "BUY" and o["zone"]["far"] == 1.0832 and o["signal"]["signal_id"] == "abc123def456"
-    assert o["expires_at"] == "2026-12-18T17:00:00+00:00"
+    assert o["expires_at"] is None
     # and the normal rules now apply to it
     mt5.order_send = lambda req: SimpleNamespace(retcode=10009, comment="")
     mt5.last_error = lambda: (0, "")
-    out = b.manage(T, halted=True, guard_code=None, news_status=lambda s: CLEAR)
-    assert out[0]["reason"] == "Bot stopped"
+    out = b.manage(T, guard_code="DAILY_LOSS")
+    assert out[0]["reason"] == "Guardrail: DAILY_LOSS"
 
 
-def test_adopted_order_without_a_record_skips_only_the_zone_check(mt5, tmp_path):
+def test_adopted_order_without_a_record(mt5, tmp_path):
     mt5.terminal_info = lambda: SimpleNamespace(connected=True)
     mt5.positions_get = lambda **k: []
     mt5.symbol_info = lambda s: SimpleNamespace(digits=5)
     mt5.orders_get = lambda **k: [broker_order(type_=3)]
-    b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl",
-                         closed_close=lambda s, tf: 9.9, magic=777)
-    assert b.manage(T, halted=False, guard_code=None, news_status=lambda s: CLEAR) == []
+    b = orders.OrderBook(mt5, path=tmp_path / "o.json", activity_path=tmp_path / "a.jsonl", magic=777)
+    assert b.manage(T, guard_code=None) == []
     assert b.orders["81"]["direction"] == "SELL" and b.orders["81"]["zone"]["far"] is None
 
 

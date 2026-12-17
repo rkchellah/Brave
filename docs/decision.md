@@ -696,3 +696,30 @@ news exit (close 10 min before high-impact news, D30) also still applies.
   order. Most likely cause of the USDJPY order cancelled 2 s after placement
   on 2026-12-17 (no error was logged, so not proven). The zone it used stays
   marked used (Z9); owner to decide whether technical cancels should free it.
+
+### D43 — Pending orders are cancelled only by the two hard limits (Owner, 2026-12-18)
+**Owner's words:** "I did not intend pending orders to be closed
+automatically, the way jae trade he'd leave pending order execute themselves
+even after two days and his strategy is built around that"; approved option A
+with the agent's suggestions ("I approve A with those suggestions").
+**Decision:** a pending limit waits at the broker until it fills. The bot
+cancels it only when a guardrail hard limit is reached: `DAILY_LOSS` (3% on
+the UTC day) or `DRAWDOWN_HALT` (10% from peak, ends the version), because a
+fill is a new trade and those limits would not hold otherwise. Overrules D38's
+other cancels and D42's interim Friday cancel: STOP, the loss-streak pause,
+the hourly limit, a news blackout or calendar outage, the zone failing, a
+H4/H1 trend change and the weekend no longer cancel. STOP now means "no new
+orders"; to remove an order, delete it in MT5.
+**Record instead of cancel:** each limit fill stores `entry.at_fill` =
+`{checked_at, trend, trend_agrees, news_state, news_reason}` as seen when the
+bot detects the fill, so the 100-trade review can measure what the removed
+cancels would have done. `checked_at` much later than `opened_at` means the
+bot was offline at the fill.
+**Unchanged:** orders are placed only in the UK windows (D31); one order or
+position per pair (D32); open trades still close Friday 17:00 UK (D42
+interim) and 10 min before high-impact news (D30). Orders have no expiry
+(`expires_at` null; the app shows "waits until filled").
+**Agent:** strategy version **v1.2** (pending-order rule in the
+fingerprint; no trade filled under v1.1). Not verified on MT5: whether
+RoboForex fills a limit at the better price when the market opens past it
+on Sunday.

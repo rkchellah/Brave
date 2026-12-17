@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { Card, Chips, Screen, T } from '../ui';
 import { colors } from '../theme';
-import { EXIT_LABEL, dayKey, dayLabel, hm, hmUk, money, price } from '../format';
+import { EXIT_LABEL, dayKey, dayLabel, expiry, hm, hmUk, money, placedAt, price } from '../format';
 
 export default function Trades({ d, now, onOpen }) {
   const v = d.stats.version;
@@ -59,7 +59,7 @@ export default function Trades({ d, now, onOpen }) {
                 Zone {o.zone.timeframe} {price(Math.min(o.zone.near, o.zone.far), o.digits)}–{price(Math.max(o.zone.near, o.zone.far), o.digits)}
               </T>
               <T size={12} color={colors.muted} style={{ marginTop: 2 }}>
-                Placed {hm(o.placed_at)} · expires {hmUk(o.expires_at)}
+                Placed {placedAt(o.placed_at)} · {expiry(o.expires_at)}
               </T>
             </View>
           ))}

@@ -164,15 +164,6 @@ log = logging.getLogger(__name__)
 log.info(f"Log file: {_log_handler.baseFilename} (rotates at midnight, 7 days kept)")
 
 
-_TIMEFRAMES = {"M1": "TIMEFRAME_M1", "M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15", "H1": "TIMEFRAME_H1"}
-
-
-def _last_closed_close(symbol: str, timeframe: str) -> float | None:
-    """Close of the last closed bar on the zone's timeframe (position 1 = last closed)."""
-    rates = mt5.copy_rates_from_pos(symbol, getattr(mt5, _TIMEFRAMES[timeframe]), 1, 1)
-    return None if rates is None or len(rates) == 0 else float(rates[0]["close"])
-
-
 def _find_symbol(pair: str):
     """The broker's symbol for a pair: exact name, else the one symbol with those currencies."""
     info = mt5.symbol_info(pair)
@@ -231,9 +222,7 @@ class BraveBot:
         self.pairs       = PairBook()
         self.guardrails  = Guardrails(STRATEGY_TAG, day_start=day_start_from_mt5)
         self.ledger      = Ledger()
-        self.orders      = orders_module.OrderBook(mt5, closed_close=_last_closed_close,
-                                                  trend_of=strategy_module.trend_of,
-                                                  on_fill=self._on_limit_fill, magic=MAGIC_NUMBER)
+        self.orders      = orders_module.OrderBook(mt5, on_fill=self._on_limit_fill, magic=MAGIC_NUMBER)
         self.exits       = exits.ExitManager(mt5, close_position, self.news_filter.next_event_time,
                                              MAGIC_NUMBER)
 
@@ -401,7 +390,7 @@ class BraveBot:
             command = event.data if isinstance(event.data, dict) else {}
             outcome = control.handle_app_command(event.data)
             if outcome == "halted":
-                log.warning("STOP from app — no new trades. Open trades keep their stop and target.")
+                log.warning("STOP from app — no new orders. Pending orders stay at the broker (D43); open trades keep their stop and target.")
             elif outcome == "started":
                 still = self._guard_code if self._guard_code in HALT_CODES else None
                 log.warning("START from app — trading resumes at the next bar." if not still else
@@ -717,8 +706,7 @@ class BraveBot:
 
     def _manage_orders(self) -> None:
         try:
-            for ev in self.orders.manage(halted=self.halted, guard_code=self._guard_code,
-                                         news_status=self.news_filter.blackout_status):
+            for ev in self.orders.manage(guard_code=self._guard_code):
                 if ev.get("type") == "order_cancelled":
                     update_row(ev["order_id"], outcome="ORDER_CANCELLED", risk_check_result=ev["reason"])
         except LiveAccountError:
@@ -812,7 +800,8 @@ class BraveBot:
     # ── Trade ledger (step 8) ─────────────────────────────────────────
     def _open_in_ledger(self, symbol: str, ticket, direction: str, asked: float, fill: float,
                         lot: float, sl: float, tp: float, spread_signal, spread_send, news_state: str,
-                        opened_at: str, zone=None, order_id=None, signal_id: str = "") -> dict | None:
+                        opened_at: str, zone=None, order_id=None, signal_id: str = "",
+                        at_fill: dict | None = None) -> dict | None:
         info = mt5.symbol_info(symbol)
         if info is None:
             log.error(f"[ledger] {symbol} #{ticket}: no symbol info — trade not recorded in trades.json")
@@ -824,7 +813,7 @@ class BraveBot:
             tick_value=info.trade_tick_value, tick_size=info.trade_tick_size,
             spread_pips=spread_signal, spread_pips_at_send=spread_send,
             session=sessions.session_label(datetime.fromisoformat(opened_at)), news_state=news_state, zone=zone,
-            order_id=order_id, signal_id=signal_id)
+            order_id=order_id, signal_id=signal_id, at_fill=at_fill)
         activity.emit("trade_opened", symbol=symbol, direction=direction, trade_id=str(ticket),
                       trade_number=trade["number"], lot=lot, asked_price=asked, fill_price=fill,
                       spread_pips=spread_signal)
@@ -846,7 +835,29 @@ class BraveBot:
                              float(position.price_open), float(position.volume), order["sl"], order["tp"],
                              sig.get("spread_pips"), sig.get("spread_pips_at_send"),
                              sig.get("news_state", "CLEAR"), opened, zone=order.get("zone"),
-                             order_id=order["order_id"], signal_id=sig.get("signal_id", ""))
+                             order_id=order["order_id"], signal_id=sig.get("signal_id", ""),
+                             at_fill=self._fill_conditions(order["symbol"], order["direction"]))
+
+    def _fill_conditions(self, symbol: str, direction: str) -> dict:
+        """
+        D43: nothing cancels a pending order for trend or news any more; instead the
+        trade records both as they are when the bot sees the fill. `checked_at` is
+        that moment: if the bot was offline when the order filled, compare it with
+        `opened_at` before reading these values.
+        """
+        try:
+            trend = strategy_module.trend_of(symbol)
+        except Exception as e:
+            log.warning(f"[{symbol}] trend at fill not read: {e}")
+            trend = orders_module.TREND_UNKNOWN
+        try:
+            news_state, news_reason = self.news_filter.blackout_status(symbol)
+        except Exception as e:
+            news_state, news_reason = "CALENDAR_DOWN", f"News check failed: {e}"
+        return {"checked_at": datetime.now(timezone.utc).isoformat(),
+                "trend": trend or "NONE",
+                "trend_agrees": orders_module.trend_agrees(direction, trend),
+                "news_state": news_state, "news_reason": news_reason or None}
 
     def _backfill_closed_fills(self) -> int:
         """
@@ -1019,7 +1030,7 @@ class BraveBot:
         self._apply_control_state()
         self._run_exits()            # D30 exits: every tick, also while STOPPED (D22)
         self._check_midnight()       # alert once a UTC day if a position was open at 00:00
-        self._manage_orders()        # pending limits: fills, and cancels (stopped, halt, weekend, news, zone, trend)
+        self._manage_orders()        # pending limits: fills; cancels only on daily loss / drawdown (D43)
         self._observe_equity()
         self._update_fast_status()
         self._reconcile_closed_trades()

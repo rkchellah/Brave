@@ -3,26 +3,24 @@ orders.py — pending limit orders (step 4, strategy v1's entry method, D33).
 
 A setup with `order_type: "limit"` is entered with a BUY LIMIT / SELL LIMIT at
 the zone's near edge, with its stop and target attached (D30). The bot keeps
-its own record of each order in logs/<account>/orders.json and, on every
-tick, cancels an order when:
+its own record of each order in logs/<account>/orders.json.
 
-    the bot is stopped                     "Bot stopped"
-    a guardrail blocks new trades          "Guardrail: <code>"
-    the weekend starts (Friday 17:00 UK)   "Weekend close (Fri 17:00 UK)"
-    a news blackout starts (or the         the news filter's reason
-      calendar is down: fails closed)
-    the zone fails: a closed bar on the    "Zone failed: price closed beyond its far edge"
-      zone's timeframe closes beyond the
-      far edge
-    the trend changes                      "Trend changed: no longer UP"
+An order waits at the broker until price reaches it (owner, D42 and D43; the
+way JeaFx leaves limits for days). Orders are sent ORDER_TIME_GTC. The bot
+cancels one for two reasons only (D43):
+
+    the daily loss limit is reached        "Guardrail: DAILY_LOSS"
+    the drawdown halt ends the version     "Guardrail: DRAWDOWN_HALT"
+
+A fill is a new trade, so these limits would not hold otherwise. Nothing else
+cancels: not STOP, not the trend, not news, not the zone, not the weekend,
+not the loss-streak pause or the hourly limit (those only stop new orders).
+Instead the trade records, at the fill, the H4/H1 trend and the news state
+(bot.py), so the 100-trade review can see what those cancels would have done.
 
 An order that fills becomes a trade: it is written to the trade log and the
 record removed. Each placement and cancellation is an activity event
 (order_placed / order_cancelled with the reason) and a line in the bot log.
-
-A session or window ending does NOT cancel an order: it waits at the broker
-until price reaches it (owner, 2026-12-16, D42). Orders are sent
-ORDER_TIME_GTC for that reason.
 
 An order is only treated as gone when MT5 is reachable and connected to the
 broker. On 2026-12-16 the internet dropped, MT5 answered with no orders, and
@@ -31,11 +29,6 @@ Now: no answer or no broker connection → the pass is skipped. And any order
 at the broker with the bot's magic number that the book does not hold is
 taken back under management ("adopted"), with its zone from the order_placed
 event in the activity log when there is one.
-
-The checks needing strategy data take callables: `closed_close(symbol, tf)`
-(close of the last closed bar) and `trend_of(symbol)` ("UP"/"DOWN"/None).
-Without `trend_of` the trend check is skipped (the current strategy has no
-zone trend; strategy v1 provides one, step 12).
 """
 
 from __future__ import annotations
@@ -49,33 +42,25 @@ from pathlib import Path
 from typing import Callable
 
 import activity
-import sessions
 from config import LOG_DIR
 
 log = logging.getLogger(__name__)
 
 ORDERS_PATH = Path(LOG_DIR) / "orders.json"
 
-BOT_STOPPED = "Bot stopped"
-ZONE_FAILED = "Zone failed: price closed beyond its far edge"
-WEEKEND_CLOSE = "Weekend close (Fri 17:00 UK)"
+HARD_HALTS = ("DAILY_LOSS", "DRAWDOWN_HALT")   # guardrails.DAILY_LOSS / DRAWDOWN_HALT (D43)
+NO_EXPIRY = "none: waits until filled (D43)"
 
 
 # ── Pure rules ────────────────────────────────────────────────────────
-def zone_failed(direction: str, far: float, last_close: float | None) -> bool:
-    """A demand zone (BUY) fails on a close below its far edge, a supply zone (SELL) above it."""
-    if last_close is None or far is None:
-        return False
-    return last_close < far if direction == "BUY" else last_close > far
+TREND_UNKNOWN = "UNKNOWN"     # trend_of could not read the bars
 
 
-TREND_UNKNOWN = "UNKNOWN"     # trend_of could not read the bars: skip the check, never cancel on it
-
-
-def trend_changed(direction: str, trend: str | None) -> bool:
+def trend_agrees(direction: str, trend: str | None) -> bool | None:
+    """Does the H4/H1 trend still point the order's way? None when it could not be read."""
     if trend == TREND_UNKNOWN:
-        return False
-    return trend != ("UP" if direction == "BUY" else "DOWN")
+        return None
+    return trend == ("UP" if direction == "BUY" else "DOWN")
 
 
 def limit_price_valid(direction: str, price: float, bid: float, ask: float) -> bool:
@@ -83,41 +68,22 @@ def limit_price_valid(direction: str, price: float, bid: float, ask: float) -> b
     return price < ask if direction == "BUY" else price > bid
 
 
-def cancel_reason(order: dict, now: datetime, *, halted: bool, guard_code: str | None,
-                  news: tuple[str, str], last_close: float | None,
-                  trend: str | None, check_trend: bool) -> str | None:
-    """Why this pending order must go now, or None. Pure."""
-    if halted:
-        return BOT_STOPPED
-    if guard_code:
+def cancel_reason(guard_code: str | None) -> str | None:
+    """Why the bot's pending orders must go now, or None (D43: the two hard limits only)."""
+    if guard_code in HARD_HALTS:
         return f"Guardrail: {guard_code}"
-    expires = datetime.fromisoformat(order["expires_at"])
-    if now >= expires or not sessions.holding_allowed(now):
-        return WEEKEND_CLOSE
-    state, reason = news
-    if state != "CLEAR":
-        return reason or f"News: {state}"
-    far = (order.get("zone") or {}).get("far")
-    if zone_failed(order["direction"], None if far is None else float(far), last_close):
-        return ZONE_FAILED
-    if check_trend and trend_changed(order["direction"], trend):
-        return f"Trend changed: no longer {'UP' if order['direction'] == 'BUY' else 'DOWN'}"
     return None
 
 
 # ── The book ──────────────────────────────────────────────────────────
 class OrderBook:
     def __init__(self, mt5_module, path: Path | None = None,
-                 closed_close: Callable[[str, str], float | None] | None = None,
-                 trend_of: Callable[[str], str | None] | None = None,
                  on_fill: Callable[[dict, object], None] | None = None,
                  activity_path: Path | None = None, magic: int | None = None):
         self.mt5 = mt5_module
         self.magic = magic              # None: no adoption of untracked broker orders
         self._unreachable_logged = False
         self.path = path or ORDERS_PATH
-        self.closed_close = closed_close
-        self.trend_of = trend_of
         self.on_fill = on_fill
         self.activity_path = activity_path
         self.orders: dict[str, dict] = self._load()
@@ -145,24 +111,22 @@ class OrderBook:
     def add(self, ticket: int, symbol: str, signal: dict, lot: float, digits: int,
             now: datetime | None = None) -> dict:
         now = now or datetime.now(timezone.utc)
-        expires = sessions.week_close(now)
         order = {
             "order_id": str(ticket), "symbol": symbol, "direction": signal["direction"],
             "type": "limit", "digits": digits, "lot": lot,
             "price": float(signal["entry_price"]),
             "sl": float(signal["suggested_sl"]), "tp": float(signal["suggested_tp"]),
             "zone": dict(signal["zone"]),
-            "placed_at": now.isoformat(), "expires_at": expires.isoformat(),
-            "expires_reason": "weekend close, Friday 17:00 UK",
+            "placed_at": now.isoformat(), "expires_at": None, "expires_reason": NO_EXPIRY,
             "signal": {k: v for k, v in signal.items() if isinstance(v, (str, int, float, bool, dict, type(None)))},
         }
         self.orders[str(ticket)] = order
         self._save()
         activity.emit("order_placed", self.activity_path, now, order_id=str(ticket), symbol=symbol,
                       direction=order["direction"], price=order["price"], digits=digits,
-                      zone=order["zone"], expires_at=order["expires_at"])
+                      zone=order["zone"], expires_at=None)
         log.info(f"[orders] {symbol} {order['direction']} limit #{ticket} @ {order['price']} "
-                 f"placed, expires {order['expires_at']}")
+                 f"placed, waits until filled")
         return order
 
     def public(self) -> dict:
@@ -170,9 +134,8 @@ class OrderBook:
         return {k: {f: v for f, v in o.items() if f != "signal"} for k, o in self.orders.items()}
 
     # every tick
-    def manage(self, now: datetime | None = None, *, halted: bool, guard_code: str | None,
-               news_status: Callable[[str], tuple[str, str]]) -> list[dict]:
-        """Detect fills, cancel what must go. Returns the events of this pass."""
+    def manage(self, now: datetime | None = None, *, guard_code: str | None) -> list[dict]:
+        """Detect fills, cancel on a hard limit (D43). Returns the events of this pass."""
         if not self.orders and self.magic is None:
             return []
         now = now or datetime.now(timezone.utc)
@@ -190,20 +153,11 @@ class OrderBook:
         live = {str(o.ticket): o for o in broker}
         self._adopt(live, now)
         events = []
+        reason = cancel_reason(guard_code)
         for oid, order in list(self.orders.items()):
             if oid not in live:
                 events.append(self._resolve_gone(oid, order, now))
                 continue
-            try:
-                tf = (order.get("zone") or {}).get("timeframe")
-                last_close = (self.closed_close(order["symbol"], tf)
-                              if self.closed_close and tf else None)
-                trend = self.trend_of(order["symbol"]) if self.trend_of else None
-                reason = cancel_reason(order, now, halted=halted, guard_code=guard_code,
-                                       news=news_status(order["symbol"]), last_close=last_close,
-                                       trend=trend, check_trend=self.trend_of is not None)
-            except Exception as e:
-                reason = f"Order check failed: {e}"       # fail closed
             if reason:
                 ev = self.cancel(oid, reason, now)
                 if ev:
@@ -248,13 +202,12 @@ class OrderBook:
                 "lot": float(getattr(o, "volume_current", 0) or getattr(o, "volume_initial", 0)),
                 "price": float(o.price_open), "sl": float(o.sl), "tp": float(o.tp), "zone": dict(zone),
                 "placed_at": ev.get("at") or now.isoformat(),
-                "expires_at": sessions.week_close(now).isoformat(),
-                "expires_reason": "weekend close, Friday 17:00 UK",
+                "expires_at": None, "expires_reason": NO_EXPIRY,
                 "adopted_at": now.isoformat(),
                 "signal": {"signal_id": sid, "direction": direction},
             }
             log.warning(f"[orders] {o.symbol} {direction} limit #{oid} @ {o.price_open} was at the broker "
-                        f"but not tracked — adopted ({'zone from the activity log' if ev else 'zone unknown: no zone-fail check'})")
+                        f"but not tracked — adopted ({'zone from the activity log' if ev else 'zone unknown'})")
         self._save()
 
     def cancel(self, oid: str, reason: str, now: datetime | None = None) -> dict | None:

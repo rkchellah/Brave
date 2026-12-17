@@ -99,3 +99,8 @@ export const hmUk = (iso) => {
   const u = ukHm(iso);
   return l === u ? l : `${l} (${u} UK)`;
 };
+
+// Pending orders (D43): no expiry, they wait until filled. Older orders may still carry one.
+export const expiry = (iso) => (iso ? `expires ${hmUk(iso)}` : 'waits until filled');
+// An order can wait for days, so its placement shows the date too.
+export const placedAt = (iso) => (iso ? `${dayMonth(iso)} ${hm(iso)}` : '–');

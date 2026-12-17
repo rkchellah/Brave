@@ -169,7 +169,8 @@ version is kept; the app filters on `strategy_version`.
 | `entry.session` | `"UK morning"` \| `"UK afternoon"` \| `"Outside UK windows"` | The D31 window the order filled in; since D42 a pending order can fill at any time, so `"Outside UK windows"` (the fill time is `opened_at`) | 8 |
 | `entry.spread_pips` / `entry.spread_pips_at_send` | number | At signal / on the tick the order was priced from | 8 (at signal: in the evaluation log and the `SETUP_BLOCKED` alert only) |
 | `entry.zone` | object | `{timeframe, near, far}`: the zone the entry came from (`near` = entry edge, `far` = the edge the stop sits beyond). Replaces `entry.atr_pips` (D23's ATR stop is gone, D30) | 8 |
-| `entry.news_state` | string | `CLEAR` for every executed trade; kept for the record | ✅ |
+| `entry.news_state` | string | `CLEAR` for every executed trade (news state when the order was placed); kept for the record | ✅ |
+| `entry.at_fill` | object \| null | Limit fills only (D43): `{checked_at, trend, trend_agrees, news_state, news_reason}` as the bot saw them when it detected the fill. `trend` = `"UP"` \| `"DOWN"` \| `"NONE"` \| `"UNKNOWN"`; `trend_agrees` = bool \| null (null when the bars could not be read). If `checked_at` is much later than `opened_at` the bot was offline at the fill | 8 |
 | `signal_id` | string | Joins to the evaluation log | ✅ |
 
 **Trade detail, the costs card (D25, replaces the PNG's version). Layout only; the numbers are illustrative:**
@@ -198,8 +199,8 @@ Trades shows them at the top.
 | `sl` / `tp` | number | As D30 | 9 |
 | `zone` | object | `{timeframe, near, far}` | 9 |
 | `placed_at` | ISO | | 9 |
-| `expires_at` | ISO | When the bot cancels it if unfilled: the end of the current UK window (12:00 or 17:00 UK) | 9 |
-| `expires_reason` | string | e.g. "entry window ends 17:00 UK" | 9 |
+| `expires_at` | ISO \| null | Since D43 always null: an order waits until it fills. It is cancelled only on `DAILY_LOSS` or `DRAWDOWN_HALT` | 9 |
+| `expires_reason` | string | "none: waits until filled (D43)" | 9 |
 
 ### `activity/{push_id}`: the event feed, written by the bot
 

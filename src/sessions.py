@@ -3,10 +3,10 @@ sessions.py — the UK trading windows (D31), in Europe/London time.
 
     New orders are placed only 08:00–12:00 and 13:00–17:00 UK, Monday to
     Friday (D31). A pending order stays until it fills, whatever the
-    session, and a filled trade runs to its stop or target (owner,
-    2026-12-16, D42). The only time cut is the weekend: Friday 17:00 UK
-    every pending order is cancelled and every open trade closed (D42
-    interim, from D30's 17:00 close, until the owner decides).
+    session or day (D42, D43), and a filled trade runs to its stop or
+    target. The only time cut is for open trades: Friday 17:00 UK every
+    open trade is closed for the weekend (D42 interim, until the owner
+    decides).
 
 Europe/London handles GMT/BST. The guardrails' daily-loss day stays 00:00 UTC
 (D31); only the windows are UK time. Pure functions: pass `now` (aware UTC).
@@ -67,7 +67,7 @@ def next_open(now: datetime) -> datetime:
 
 
 def holding_allowed(now: datetime) -> bool:
-    """False from Friday 17:00 UK to Monday 00:00 UK: open trades close, pending orders go (D42)."""
+    """False from Friday 17:00 UK to Monday 00:00 UK: open trades close (D42). Pending orders stay (D43)."""
     local = uk(now)
     if local.weekday() < WEEK_CLOSE_DAY:
         return True

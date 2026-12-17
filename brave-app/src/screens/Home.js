@@ -2,7 +2,7 @@ import React from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { Card, Dot, Pill, Row, Screen, T, Tag } from '../ui';
 import { colors } from '../theme';
-import { ago, duration, hm, hmUk, money, pct, price } from '../format';
+import { ago, duration, expiry, hm, hmUk, money, pct, placedAt, price } from '../format';
 import { halted, offline, sending, notConfirmed } from '../state';
 
 const HALT_TEXT = {
@@ -125,7 +125,7 @@ export default function Home({ d, app, now, onStop, onStart, onSeeTrades }) {
               <T size={12} color={colors.muted} style={{ marginTop: 4 }}>
                 Zone {o.zone.timeframe} {price(Math.min(o.zone.near, o.zone.far), o.digits)}–{price(Math.max(o.zone.near, o.zone.far), o.digits)}
               </T>
-              <T size={12} color={colors.muted} style={{ marginTop: 2 }}>Expires {hmUk(o.expires_at)}</T>
+              <T size={12} color={colors.muted} style={{ marginTop: 2 }}>Placed {placedAt(o.placed_at)} · {expiry(o.expires_at)}</T>
             </View>
           ))}
         </Card>
@@ -160,7 +160,7 @@ function SessionCard({ d, dim }) {
       <Row label="Entry window" value={s.open ? `Open · ${s.name}` : 'Closed'}
            valueColor={s.open ? colors.green : colors.muted} />
       <Row label={s.open ? 'New entries until' : 'Next opens'} value={hmUk(s.open ? s.until : s.next_open)} />
-      <T size={11} color={colors.muted}>UK session hours {s.hours_uk} (Europe/London). Orders are placed only in these hours; they wait until price reaches them and a filled trade runs to its stop or target. Everything closes Friday 17:00 UK.</T>
+      <T size={11} color={colors.muted}>UK session hours {s.hours_uk} (Europe/London). Orders are placed only in these hours and wait until price reaches them, whatever the day. A filled trade runs to its stop or target; open trades close Friday 17:00 UK.</T>
     </Card>
   );
 }
