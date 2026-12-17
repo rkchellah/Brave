@@ -720,6 +720,8 @@ position per pair (D32); open trades still close Friday 17:00 UK (D42
 interim) and 10 min before high-impact news (D30). Orders have no expiry
 (`expires_at` null; the app shows "waits until filled").
 **Agent:** strategy version **v1.2** (pending-order rule in the
-fingerprint; no trade filled under v1.1). Not verified on MT5: whether
-RoboForex fills a limit at the better price when the market opens past it
-on Sunday.
+fingerprint; no trade filled under v1.1).
+**Owner checked (2026-12-18):** on RoboForex a pending order not filled by
+Friday carries over to Monday. Still not observed: the fill price when the
+market opens past the order (MT5 normally fills at the opening price); the
+first such fill will show it (`fill_price` vs `asked_price`).
