@@ -39,8 +39,7 @@ export default function Home({ d, app, now, onStop, onStart, onSeeTrades }) {
   const header = (
     <View style={{ marginBottom: 4 }}>
       <View style={st.titleRow}>
-        <T size={26} weight="medium" color={colors.onDark}>Brave</T>
-        <View style={{ marginLeft: 10 }}><Tag>{b.account.mode}</Tag></View>
+        <Tag>{b.account.mode}</Tag>
       </View>
       <View style={st.statusRow}>
         <Dot color={line.dot} />
